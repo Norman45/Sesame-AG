@@ -41,6 +41,8 @@ import io.github.aoguai.sesameag.task.common.TaskFlowItem
 import io.github.aoguai.sesameag.task.common.TaskFlowPhase
 import io.github.aoguai.sesameag.task.common.TaskFlowSnapshot
 import io.github.aoguai.sesameag.task.common.TaskRpcFailureType
+import io.github.aoguai.sesameag.task.goldenBean.GoldenBeanRpcCall
+import io.github.aoguai.sesameag.task.goldenBean.GoldenBeanTreasureSupport
 import io.github.aoguai.sesameag.util.FriendGuard
 import io.github.aoguai.sesameag.util.JsonUtil
 import io.github.aoguai.sesameag.util.Log
@@ -188,7 +190,7 @@ class AntStall : ModelTask() {
                     sessionEpoch = AccountSessionCoordinator.currentSessionEpoch(),
                 )
             if (PersistentLaunchPolicy.isFrontLaunchDisabled(schedule.lastError)) {
-                Log.stall("新村持久子任务[$group][$childId]已因禁止系统调度前台拉起目标应用降级为仅进程存活时等待，需手动打开目标应用后恢复")
+                Log.stall("新村任务[$group][$childId]等待中；目标应用退出后需手动打开恢复")
             }
             return schedule.takeIf { it.state == PersistentScheduleState.SCHEDULED }
         } catch (t: Throwable) {
@@ -293,11 +295,7 @@ class AntStall : ModelTask() {
                 if (stallAutoTask.value != true) return TaskExecutionOutcome.SKIPPED
                 if (Status.hasFlagToday(StatusFlags.FLAG_ANTSTALL_TASKS_DONE)) return TaskExecutionOutcome.SKIPPED
                 loggedTaskMessages.clear()
-                if (taskList()) {
-                    TaskExecutionOutcome.SUCCESS
-                } else {
-                    TaskExecutionOutcome.DEFERRED
-                }
+                taskList()
             }
             else -> {
                 Log.stall("未知新村持久子任务[$group][$childId]，跳过")
@@ -311,7 +309,7 @@ class AntStall : ModelTask() {
             addField(
                 BooleanModelField("stallAutoOpen", "摆摊 | 开启", false)
                     .withDesc(
-                        "自动把空闲小摊派到好友村庄摆摊；关闭后不会执行摆摊流程。",
+                        "自动将空闲小摊派到好友村庄摆摊。",
                     ).also { stallAutoOpen = it },
             )
             addField(
@@ -496,7 +494,7 @@ class AntStall : ModelTask() {
             addField(
                 BooleanModelField("stallAssistFriend", "好友助力 | 开启", false)
                     .withDesc(
-                        "按好友助力列表自动执行新村助力；关闭后不会发起助力。",
+                        "为列表中的好友助力。",
                     ).also { stallAssistFriend = it },
             )
             addField(
@@ -1428,7 +1426,7 @@ class AntStall : ModelTask() {
     private fun taskList(
         allowMarkDone: Boolean = true,
         executionState: TaskFlowExecutionState = TaskFlowExecutionState(),
-    ): Boolean {
+    ): TaskExecutionOutcome {
         try {
             val adapter = StallTaskFlowAdapter()
             val result =
@@ -1439,12 +1437,19 @@ class AntStall : ModelTask() {
                 ).run()
             if (allowMarkDone && result.completed && !result.stopped && adapter.canMarkTasksDone()) {
                 Status.setFlagToday(StatusFlags.FLAG_ANTSTALL_TASKS_DONE)
-                return true
+            }
+            return when {
+                result.interrupted -> TaskExecutionOutcome.CANCELLED
+                result.failureCount > 0 || result.stopped -> TaskExecutionOutcome.FAILED
+                result.deferredUntil != null -> TaskExecutionOutcome.DEFERRED
+                result.actionAttempted || result.completed -> TaskExecutionOutcome.SUCCESS
+                else -> TaskExecutionOutcome.SKIPPED
             }
         } catch (t: Throwable) {
+            if (t is InterruptedException || t is CancellationException) throw t
             Log.printStackTrace(TAG, "taskList err:", t)
         }
-        return false
+        return TaskExecutionOutcome.FAILED
     }
 
     private fun buildStallTaskItems(response: JSONObject): List<TaskFlowItem> {
@@ -1545,7 +1550,10 @@ class AntStall : ModelTask() {
                 isStallRewardReadyStatus(item.status) -> TaskFlowPhase.REWARD_READY
                 isStallTerminalStatus(item.status) -> TaskFlowPhase.TERMINAL
                 isStallTodoStatus(item.status) ->
-                    if (resolveStallTaskCompleteRoute(item) == StallTaskCompleteRoute.BUSINESS_ACTION) {
+                    if (resolveStallTaskCompleteRoute(item) == StallTaskCompleteRoute.BUSINESS_ACTION &&
+                        GameCenterPlayRpcCall.resolveTaskAction(item.raw).action !=
+                        GameCenterPlayRpcCall.TaskAction.LEGACY_EXTERNAL_REPORT
+                    ) {
                         TaskFlowPhase.BUSINESS_ACTION
                     } else {
                         TaskFlowPhase.READY_TO_COMPLETE
@@ -1607,7 +1615,12 @@ class AntStall : ModelTask() {
                                         detail = stallTaskActionDetail(item, "gameReport"), logger = Log::stall)
                                 }
                             } else {
-                                finishTask(item)
+                                TaskFlowActionResult.defer(
+                                    deferredReason = DeferredReason.PREREQUISITE_PENDING,
+                                    message = "等待所属业务进度达标",
+                                    raw = item.raw?.toString().orEmpty(),
+                                    detail = stallTaskActionDetail(item, "businessProgress"),
+                                )
                             }
                         }
                         StallTaskCompleteRoute.DAILY_QA -> {
@@ -2111,6 +2124,43 @@ class AntStall : ModelTask() {
      * @brief 完成任务
      */
     private fun finishTask(item: TaskFlowItem): TaskFlowActionResult {
+        val source = GameCenterPlayRpcCall.describeTask(item.raw).urlParameters["source"]
+        if (source == "goldenbean_farmbubble_xincun_qiandao") {
+            val entry = GoldenBeanRpcCall.MASTER_ENTRY.copy(source = source)
+            val raw = GoldenBeanRpcCall.index(entry)
+            val index = GoldenBeanTreasureSupport.parseResponse(raw)
+                ?: return GoldenBeanTreasureSupport.emptyResponseFailure(item, "index").copy(raw = raw)
+            if (!GoldenBeanTreasureSupport.isSuccess(index)) {
+                return GoldenBeanTreasureSupport.actionResult(item, index, "index")
+            }
+            val alreadySigned = GoldenBeanTreasureSupport.isTodaySigned(index)
+            val signed = if (alreadySigned) {
+                GoldenBeanTreasureSupport.parseResponse(GoldenBeanRpcCall.sync(
+                    listOf("JAR_INFO", "SIGN", "MARKETING_POPUP", "TASK_LIST"), entry,
+                ))
+            } else {
+                GoldenBeanTreasureSupport.handleDailySign(index, entry)
+            }
+            val rpc = if (alreadySigned) "GoldenBeanRpcCall.sync" else "GoldenBeanTreasureSupport.handleDailySign"
+            if (signed == null) {
+                return TaskFlowActionResult.failure(
+                    TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW,
+                    message = "金豆签到未取得有效响应或服务端signKey，详见金豆签到错误",
+                    rpc = rpc, detail = stallTaskActionDetail(item, "goldenBeanSign"),
+                    continueCurrentRoundOnFailure = true,
+                )
+            }
+            if (!GoldenBeanTreasureSupport.isSuccess(signed)) {
+                return GoldenBeanTreasureSupport.actionResult(item, signed, "sign").copy(rpc = rpc)
+            }
+            return TaskFlowActionResult.defer(
+                DeferredReason.STATE_CONFIRMATION,
+                message = if (GoldenBeanTreasureSupport.isTodaySigned(signed)) "金豆已签到，回查新村任务及奖励"
+                    else "金豆入口已查询，签到状态待确认，回查新村任务",
+                rpc = rpc, raw = signed.toString(), refreshAfterAction = true,
+                detail = stallTaskActionDetail(item, "goldenBeanSign"),
+            )
+        }
         val response =
             AntStallRpcCall.finishTask(
                 "${item.type}_${System.currentTimeMillis()}",
@@ -2132,11 +2182,7 @@ class AntStall : ModelTask() {
                 rpc = "AntStallRpcCall.finishTask",
                 detail = stallTaskActionDetail(item, "finishTask"),
             )
-            if (failure.code == "400000040") {
-                AntFarmRpcCall.doSceneTask(item.type, "ANTSTALL_TASK", failure, sceneCode = "ANTSTALL_TASK", source = "AST") { fallback ->
-                    stallTaskActionFailureResult(fallback, "AntFarmRpcCall.doFarmTask", stallTaskActionDetail(item, "finishTask"))
-                }
-            } else failure
+            failure
         }
     }
 
@@ -2518,7 +2564,8 @@ class AntStall : ModelTask() {
                         (bizInfo?.optInt("countDownSeconds") ?: 0) > 0 -> StallTaskCompleteRoute.FINISH
                     descriptor.contract != null -> StallTaskCompleteRoute.GAME_PLAY_DURATION
                     item.actionType == "VISIT_AUTO_FINISH" -> StallTaskCompleteRoute.FINISH
-                    descriptor.isGameTask && (descriptor.mappedTask != null || (item.limit ?: 0) > 0) ->
+                    descriptor.isGameTask -> StallTaskCompleteRoute.BUSINESS_ACTION
+                    item.actionType == "VISIT" && item.current != null && (item.limit ?: 0) > 0 ->
                         StallTaskCompleteRoute.BUSINESS_ACTION
                     else -> StallTaskCompleteRoute.FINISH
                 }
@@ -2554,7 +2601,7 @@ class AntStall : ModelTask() {
             "stall_game:${item.sceneCode}:${item.id}:${item.progress}", contract,
         )
         if (!result.success || result.deferredReason != null) return result
-        Log.stall("新村游戏任务⛪[${item.title}]时长上报已接受，继续任务完成闭环")
+        Log.stall("新村游戏任务⛪[${item.title}]时长已上报")
         return finishTask(item)
     }
 

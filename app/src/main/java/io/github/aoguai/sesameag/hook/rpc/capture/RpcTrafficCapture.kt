@@ -102,6 +102,7 @@ object RpcTrafficCapture {
         val startedAtMs: Long,
         val source: TrafficSource,
         val startedAtElapsedMs: Long = SystemClock.elapsedRealtime(),
+        val bridgeRequestUrl: String? = null,
     ) {
         @Volatile
         var lastActivityElapsedMs: Long = startedAtElapsedMs
@@ -175,6 +176,7 @@ object RpcTrafficCapture {
     private val mtopRequestHookInstalled = AtomicBoolean(false)
     private val h5HookInstalled = AtomicBoolean(false)
     private val captureHooks = ConcurrentHashMap<Method, XposedInterface.HookHandle>()
+    private val installingCaptureHooks = ConcurrentHashMap.newKeySet<Method>()
     // false 仅表示类入口正在安装，不把安装占位当作成功。
     private val miniHttpClassInstallations = ConcurrentHashMap<Class<*>, Boolean>()
     private val webSocketFactoryInstallations = ConcurrentHashMap<Class<*>, Boolean>()
@@ -185,6 +187,7 @@ object RpcTrafficCapture {
     private val reportedHttpCallSites = AtomicReference<Set<String>>(emptySet())
     private val httpClassDeclarations = ConcurrentHashMap<Class<*>, String>()
     private val responseHookCalls = ThreadLocal<IdentityHashMap<Any, Boolean>>()
+    private val miniHttpRequestContext = ThreadLocal<Pair<String, PendingHostRequest>>()
     private val bodyAccessorCalls = ThreadLocal<IdentityHashMap<PendingHostRequest, Boolean>>()
     private val pendingLock = Any()
     private val pendingAriverRequestQueue = ReferenceQueue<Any>()
@@ -264,6 +267,7 @@ object RpcTrafficCapture {
     fun refreshCaptureState(): Boolean {
         captureEnabledCache = null
         captureUserId = null
+        clearPendingAriverRequests()
         authorizationJob?.cancel()
         captureConfigRefresh.run()
         return false
@@ -296,19 +300,21 @@ object RpcTrafficCapture {
         captureEnabledCache = CaptureEnabledCache(userId.orEmpty(), enabled, Long.MAX_VALUE)
         if (!enabled) {
             captureUserId = null
-            synchronized(installLock) {
-                captureHooks.entries.toList().forEach { (method, handle) ->
-                    runCatching { handle.unhook() }.onSuccess {
-                        captureHooks.remove(method, handle)
-                    }.onFailure {
-                        Log.error(TAG, "卸载抓包 Hook 失败: $method ${it.stackTraceToString()}")
-                    }
-                }
+            val hooks = synchronized(installLock) {
                 ariverRequestHookInstalled.set(false)
                 mtopRequestHookInstalled.set(false)
                 h5HookInstalled.set(false)
                 miniHttpClassInstallations.clear()
                 webSocketFactoryInstallations.clear()
+                captureHooks.entries.map { it.key to it.value }
+            }
+            // 警告：卸载也会进入 Hook 框架，不得持有安装锁等待宿主类加载。
+            hooks.forEach { (method, handle) ->
+                runCatching { handle.unhook() }.onSuccess {
+                    captureHooks.remove(method, handle)
+                }.onFailure {
+                    Log.error(TAG, "卸载抓包 Hook 失败: $method ${it.stackTraceToString()}")
+                }
             }
             if (RuntimeIdentityGuard.isMainProcess()) {
                 resetCaptureSession()
@@ -346,14 +352,36 @@ object RpcTrafficCapture {
         return installed
     }
 
-    private fun installCaptureHook(method: Method, hooker: XposedInterface.Hooker): Boolean =
+    private fun installCaptureHook(method: Method, hooker: XposedInterface.Hooker): Boolean {
         synchronized(installLock) {
-            if (!isCaptureEnabled()) return@synchronized false
-            if (!captureHooks.containsKey(method)) {
-                captureHooks[method] = ApplicationHook.requireXposedInterface().hook(method).intercept(hooker)
-            }
-            true
+            if (!isCaptureEnabled()) return false
+            if (captureHooks.containsKey(method)) return true
+            if (!installingCaptureHooks.add(method)) return false
         }
+        try {
+            // 警告：Hook 框架可能再次加载类。锁只保护登记，禁止持锁安装或等待其他安装线程，
+            // 否则会与宿主 loadClass 回调反向申请安装锁形成锁顺序反转，拖住主线程。
+            val handle = ApplicationHook.requireXposedInterface().hook(method).intercept(hooker)
+            val retained = synchronized(installLock) {
+                if (isCaptureEnabled()) {
+                    captureHooks[method] = handle
+                    true
+                } else false
+            }
+            if (!retained) {
+                try {
+                    handle.unhook()
+                } catch (error: Throwable) {
+                    // 保留未成功卸载的句柄，不能遗失仍在宿主中的 Hook。
+                    captureHooks[method] = handle
+                    throw error
+                }
+            }
+            return retained
+        } finally {
+            installingCaptureHooks.remove(method)
+        }
+    }
 
     /** Lite 仅获取已确认会话的许可和配置，不初始化业务任务。 */
     fun installForCaptureOnlyProcess(classLoader: ClassLoader, context: Context): Boolean =
@@ -609,12 +637,14 @@ object RpcTrafficCapture {
                     runCatching {
                         method.isAccessible = true
                         if (!installCaptureHook(method) intercept@ { chain ->
+                            val name = chain.args.firstOrNull()
+                            if (!isCaptureEnabled() ||
+                                (name != MINI_REQUEST_CLASS && name != MINI_RESPONSE_CLASS &&
+                                    name != H5_NETWORK_CLASS && name != XRIVER_REQUEST_CLASS &&
+                                    name != MTOP_REQUEST_CLASS && name != OKHTTP_CLIENT_CLASS)
+                            ) return@intercept chain.proceed()
                             val result = chain.proceed()
-                            if (result is Class<*> &&
-                                (result.name == MINI_REQUEST_CLASS || result.name == MINI_RESPONSE_CLASS ||
-                                    result.name == H5_NETWORK_CLASS || result.name == XRIVER_REQUEST_CLASS ||
-                                    result.name == MTOP_REQUEST_CLASS || result.name == OKHTTP_CLIENT_CLASS)
-                            ) {
+                            if (result is Class<*>) {
                                 runCatching {
                                     if (result.name == OKHTTP_CLIENT_CLASS) installWebSocketFactoryHook(result)
                                     else installMiniHttpClass(result)
@@ -864,7 +894,6 @@ object RpcTrafficCapture {
 
     private fun installMiniHttpClass(targetClass: Class<*>): Boolean {
         if (targetClass.name == MTOP_REQUEST_CLASS) return installMtopRequestHook(targetClass)
-        reportMiniHttpClass(targetClass)
         if (targetClass.name == H5_NETWORK_CLASS) return installH5NetworkHook(targetClass)
         if (targetClass.name == XRIVER_REQUEST_CLASS) return installXriverHttpHooks(targetClass)
         val isRequest = when (targetClass.name) {
@@ -881,6 +910,8 @@ object RpcTrafficCapture {
             "${it.javaClass.name}@${System.identityHashCode(it)}"
         } ?: "bootstrap"
         return try {
+            // 警告：成员反射会再次触发 loadClass，必须先登记类安装状态再读取声明。
+            reportMiniHttpClass(targetClass)
             val methods = linkedMapOf<List<Class<*>>, Method>()
             var current: Class<*>? = targetClass
             while (current != null && current != Any::class.java) {
@@ -935,6 +966,7 @@ object RpcTrafficCapture {
                                 }
                                 if (completed) return@capture null
                                 val existing = transportRequest?.let(::peekPendingAriverRequest)
+                                    ?: pendingHttpDispatch(transportRequest)
                                 (existing ?: PendingHostRequest(
                                     requestId = newRequestId(),
                                     method = "${targetClass.name}#$methodName",
@@ -951,17 +983,31 @@ object RpcTrafficCapture {
                                     }
                                 }
                             } else {
-                                emit(
-                                    RpcTrafficEvent(
-                                        title = TrafficSource.MINI_HTTP.title,
-                                        phase = TrafficPhase.RESPONSE,
-                                        source = TrafficSource.MINI_HTTP,
-                                        method = args.getOrNull(0) as? String ?: "${targetClass.name}#$methodName",
-                                        payload = payload,
-                                        note = responseNote,
-                                        correlationStatus = "UNMATCHED",
-                                    ),
-                                )
+                                val observedObjects = (args + chain.getThisObject()).filterNotNull()
+                                val linkedRequests = observedObjects.mapNotNull(::peekPendingAriverRequest)
+                                val associated = linkedRequests.distinctBy { it.requestId }.singleOrNull()
+                                val alreadyCompleted = synchronized(pendingLock) {
+                                    observedObjects.any { pendingAriverRequests[WeakIdentityKey(it)]?.completed == true }
+                                }
+                                if (!alreadyCompleted) {
+                                    if (associated != null && args.getOrNull(1) != null) {
+                                        recordHostResponse(associated, payload, note = responseNote)
+                                    } else if (associated != null) {
+                                        recordHostResponse(associated, payload, terminal = false, note = "response_body_not_observed; $responseNote")
+                                    } else {
+                                        emit(
+                                            RpcTrafficEvent(
+                                                title = TrafficSource.MINI_HTTP.title,
+                                                phase = TrafficPhase.RESPONSE,
+                                                source = TrafficSource.MINI_HTTP,
+                                                method = args.getOrNull(0) as? String ?: "${targetClass.name}#$methodName",
+                                                payload = payload,
+                                                note = "${if (args.getOrNull(1) == null) "response_body_not_observed; " else ""}no_request_object; $responseNote",
+                                                correlationStatus = "UNMATCHED",
+                                            ),
+                                        )
+                                    }
+                                }
                                 null
                             }
                         }.onFailure { error ->
@@ -980,6 +1026,10 @@ object RpcTrafficCapture {
                             }
                         }.getOrNull()
                         val associatedCallback = linkedCallback
+                        val previousHttpRequest = miniHttpRequestContext.get()
+                        if (isRequest && pending != null) {
+                            sessionId?.let { miniHttpRequestContext.set(it to pending) }
+                        }
                         val result = try {
                             chain.proceed()
                         } catch (error: Throwable) {
@@ -1007,6 +1057,9 @@ object RpcTrafficCapture {
                                 runCatching { Log.runtime(TAG, "记录小程序 HTTP 异常失败: ${it.stackTraceToString()}") }
                             }
                             throw error
+                        } finally {
+                            if (previousHttpRequest == null) miniHttpRequestContext.remove()
+                            else miniHttpRequestContext.set(previousHttpRequest)
                         }
                         if (associatedCallback != null) {
                             runCatching { tryRecordAriverResponseFromField(associatedCallback) }.onFailure {
@@ -1044,6 +1097,7 @@ object RpcTrafficCapture {
             miniHttpClassInstallations.putIfAbsent(targetClass, false)?.let { return it }
         }
         return try {
+            reportMiniHttpClass(targetClass)
             val loader = targetClass.classLoader
             val methods = listOf(
                 targetClass.getDeclaredMethod(
@@ -1071,47 +1125,80 @@ object RpcTrafficCapture {
                     if (!installCaptureHook(method) intercept@ { chain ->
                         val startedAt = SystemClock.elapsedRealtime()
                         var callSession: String? = null
-                        val event = runCatching capture@ {
-                            if (!isCaptureEnabled()) return@capture null
-                            callSession = activeSessionId()
-                            RpcTrafficEvent(
-                                title = TrafficSource.MINI_HTTP.title,
-                                phase = if (isRequest) TrafficPhase.REQUEST else TrafficPhase.RESPONSE,
-                                source = TrafficSource.MINI_HTTP,
-                                method = "${targetClass.name}#${method.name}",
-                                requestId = if (isRequest) newRequestId() else null,
-                                payload = snapshotMiniHttpArguments(method, chain.args.toList()),
-                                note = if (isRequest) "response_correlation_unavailable" else
-                                    "response_correlation_unavailable; ${recordHttpResponseCallSite(method)}",
-                                correlationStatus = if (isRequest) null else "UNMATCHED",
-                            ).also(::emit)
+                        var pending: PendingHostRequest? = null
+                        runCatching {
+                            if (isCaptureEnabled()) {
+                                callSession = activeSessionId()
+                                val args = chain.args.toList()
+                                val payload = snapshotMiniHttpArguments(method, args)
+                                val methodName = "${targetClass.name}#${method.name}"
+                                if (isRequest) {
+                                    val rawUrl = runCatching {
+                                        args.getOrNull(1)?.let { JSONObject(it.toString()).optString("url") }
+                                    }.getOrNull().orEmpty()
+                                    pending = PendingHostRequest(
+                                        requestId = newRequestId(),
+                                        method = methodName,
+                                        requestPayload = payload,
+                                        startedAtMs = System.currentTimeMillis(),
+                                        source = TrafficSource.MINI_HTTP,
+                                        bridgeRequestUrl = rawUrl,
+                                    ).also(::recordHostRequest)
+                                } else {
+                                    // 桥回调没有请求对象，URL 和页面不能区分同页的并发请求。
+                                    val note = if (args.getOrNull(1) == null) "response_body_not_observed; " else ""
+                                    emit(RpcTrafficEvent(
+                                        title = TrafficSource.MINI_HTTP.title,
+                                        phase = TrafficPhase.RESPONSE,
+                                        source = TrafficSource.MINI_HTTP,
+                                        method = methodName,
+                                        payload = payload,
+                                        note = "${note}no_request_object; ${recordHttpResponseCallSite(method)}",
+                                        correlationStatus = "UNMATCHED",
+                                    ))
+                                }
+                            }
                         }.onFailure {
                             runCatching { Log.runtime(TAG, "记录 XRiver HTTP 调用失败: $method ${it.stackTraceToString()}") }
-                        }.getOrNull()
+                        }
+                        val request = pending
+                        val session = callSession
+                        val previousHttpRequest = miniHttpRequestContext.get()
+                        if (request != null && session != null) miniHttpRequestContext.set(session to request)
                         val result = try {
                             chain.proceed()
                         } catch (error: Throwable) {
                             runCatching {
-                                if (event != null && isCaptureEnabled() && activeSessionId() == callSession) {
-                                    emit(event.copy(
-                                        phase = TrafficPhase.ERROR,
-                                        payload = null,
-                                        elapsedMs = SystemClock.elapsedRealtime() - startedAt,
-                                        note = "${error.javaClass.name}: ${error.message.orEmpty()}",
-                                    ))
+                                if (request != null && isCaptureEnabled() && activeSessionId() == session) {
+                                    recordHostError(request, "bridge_call_error: ${error.javaClass.name}")
                                 }
                             }.onFailure {
                                 runCatching { Log.runtime(TAG, "记录 XRiver HTTP 异常失败: ${it.stackTraceToString()}") }
                             }
                             throw error
+                        } finally {
+                            if (previousHttpRequest == null) miniHttpRequestContext.remove()
+                            else miniHttpRequestContext.set(previousHttpRequest)
                         }
-                        if (isRequest && event != null) runCatching {
-                            if (isCaptureEnabled() && activeSessionId() == callSession) {
-                                // boolean 是桥调用的返回值；异步 HTTP 终态需要独立的关联依据。
-                                emit(event.copy(
+                        if (request != null) runCatching {
+                            if (isCaptureEnabled() && activeSessionId() == session) {
+                                val noTransport = synchronized(pendingLock) {
+                                    pendingAriverRequestsById[request.requestId] === request &&
+                                        pendingAriverRequests.values.none { request in it.requests } &&
+                                        takePendingHostRequest(request)
+                                }
+                                // boolean 只表示桥函数返回，响应是否执行由实际传输观察确认。
+                                val note = if (noTransport) "bridge_dispatch_return_not_http_response; transport_not_observed"
+                                    else "bridge_dispatch_return_not_http_response"
+                                emit(RpcTrafficEvent(
+                                    title = request.source.title,
+                                    phase = TrafficPhase.REQUEST,
+                                    source = request.source,
+                                    method = request.method,
+                                    requestId = request.requestId,
                                     payload = JSONObject().put("returnValue", result ?: JSONObject.NULL).toString(),
                                     elapsedMs = SystemClock.elapsedRealtime() - startedAt,
-                                    note = "bridge_dispatch_return_not_http_response",
+                                    note = note,
                                 ))
                             }
                         }.onFailure {
@@ -1193,12 +1280,26 @@ object RpcTrafficCapture {
         }
     }
 
+    private fun pendingHttpDispatch(transport: Any?): PendingHostRequest? {
+        val (session, pending) = miniHttpRequestContext.get() ?: return null
+        if (session != activeSessionId() || synchronized(pendingLock) {
+                pendingAriverRequestsById[pending.requestId] !== pending
+            }
+        ) return null
+        val bridgeUrl = pending.bridgeRequestUrl ?: return pending
+        // URL 只用于核对同一调用栈内实际创建的请求，传输后的响应只认对象身份。
+        if (transport == null || bridgeUrl.isBlank()) return null
+        val transportUrl = runCatching { findField(transport.javaClass, "mUrl")?.get(transport) as? String }.getOrNull()
+        return pending.takeIf { bridgeUrl == transportUrl }
+    }
+
     private fun installH5NetworkHook(targetClass: Class<*>): Boolean {
         synchronized(installLock) {
             if (!isCaptureEnabled()) return false
             miniHttpClassInstallations.putIfAbsent(targetClass, false)?.let { return it }
         }
         return try {
+            reportMiniHttpClass(targetClass)
             val methods = linkedMapOf<List<Class<*>>, Method>()
             var owner: Class<*>? = targetClass
             while (owner != null && owner != Any::class.java) {
@@ -1219,7 +1320,7 @@ object RpcTrafficCapture {
                             if (requestObject == null || !isCaptureEnabled()) return@capture null
                             val payload = snapshotMiniHttpArguments(method, chain.args.toList(), setOf(0))
                             val httpMethod = findField(requestObject.javaClass, "requestMethod")?.get(requestObject) as? String
-                            val existing = peekPendingAriverRequest(requestObject)
+                            val existing = peekPendingAriverRequest(requestObject) ?: pendingHttpDispatch(requestObject)
                             val request = existing ?: PendingHostRequest(
                                 requestId = newRequestId(),
                                 method = "${targetClass.name}#enqueue",
@@ -1245,6 +1346,8 @@ object RpcTrafficCapture {
                         }.onFailure {
                             runCatching { Log.runtime(TAG, "记录 HTTP 传输请求失败: ${it.stackTraceToString()}") }
                         }.getOrNull()
+                        val previousHttpRequest = miniHttpRequestContext.get()
+                        if (pending != null) sessionId?.let { miniHttpRequestContext.set(it to pending) }
                         val result = try {
                             chain.proceed()
                         } catch (error: Throwable) {
@@ -1254,6 +1357,9 @@ object RpcTrafficCapture {
                                 runCatching { Log.runtime(TAG, "记录 HTTP 传输异常失败: ${it.stackTraceToString()}") }
                             }
                             throw error
+                        } finally {
+                            if (previousHttpRequest == null) miniHttpRequestContext.remove()
+                            else miniHttpRequestContext.set(previousHttpRequest)
                         }
                         if (pending != null) runCatching {
                             if (result is Future<*>) {
@@ -1316,6 +1422,10 @@ object RpcTrafficCapture {
                     if (calls.put(future, true) != null) return@intercept chain.proceed()
                     val pending = observed.first
                     val capturedSession = sessionId
+                    val previousHttpRequest = miniHttpRequestContext.get()
+                    if (pending != null && capturedSession != null) {
+                        miniHttpRequestContext.set(capturedSession to pending)
+                    }
                     try {
                         val result = try {
                             chain.proceed()
@@ -1381,6 +1491,8 @@ object RpcTrafficCapture {
                         }
                         result
                     } finally {
+                        if (previousHttpRequest == null) miniHttpRequestContext.remove()
+                        else miniHttpRequestContext.set(previousHttpRequest)
                         calls.remove(future)
                         if (calls.isEmpty()) responseHookCalls.remove()
                     }
@@ -1534,7 +1646,7 @@ object RpcTrafficCapture {
             }
         }
         methods.forEach { method ->
-            val installation = synchronized(installLock) {
+            val installation = run {
                 if (captureHooks.containsKey(method)) return@forEach
                 runCatching {
                     method.isAccessible = true
@@ -2013,6 +2125,9 @@ object RpcTrafficCapture {
     }.getOrDefault(false)
 
     private fun installAriverResponseClass(callbackClass: Class<*>): Boolean = runCatching {
+        if (!isCaptureEnabled()) return@runCatching false
+        // 回调类安装成功后复用结果，不在每次 RPC 请求中重新解析全部方法和参数类型。
+        if (miniHttpClassInstallations[callbackClass] == true) return@runCatching true
         val methods = linkedMapOf<Pair<String, List<Class<*>>>, Method>()
         var owner: Class<*>? = callbackClass
         while (owner != null && owner != Any::class.java) {
@@ -2088,7 +2203,11 @@ object RpcTrafficCapture {
                 runCatching { Log.runtime(TAG, "安装 BridgeCallback 响应抓包失败: $method ${it.stackTraceToString()}") }
             }
         }
-        methods.isNotEmpty() && methods.values.all { captureHooks.containsKey(it) }
+        synchronized(installLock) {
+            val installed = isCaptureEnabled() && methods.isNotEmpty() && methods.values.all { captureHooks.containsKey(it) }
+            if (installed) miniHttpClassInstallations[callbackClass] = true
+            installed
+        }
     }.onFailure {
         runCatching { Log.runtime(TAG, "读取 BridgeCallback 接口失败: ${callbackClass.name} ${it.stackTraceToString()}") }
     }.getOrDefault(false)
@@ -2234,6 +2353,7 @@ object RpcTrafficCapture {
                 method = pending.method,
                 requestId = pending.requestId,
                 payload = pending.requestPayload,
+                note = if (pending.bridgeRequestUrl != null) "bridge_request" else null,
             ),
         )
         synchronized(pendingLock) {
@@ -2595,7 +2715,7 @@ object RpcTrafficCapture {
         pendingAriverRequestsById.values.toList()
             .filter { now - it.lastActivityElapsedMs >= PENDING_RESPONSE_TIMEOUT_MS }
             .forEach { pending ->
-                recordHostError(pending, "capture_response_timeout", "TIMEOUT")
+                recordHostError(pending, "response_observation_timeout; network_result_unknown", "OBSERVATION_TIMEOUT")
             }
     }
 
@@ -2653,11 +2773,8 @@ object RpcTrafficCapture {
         }
     }
 
-    private fun isCaptureEnabled(): Boolean {
-        val enabled = captureUserId != null && captureEnabledCache?.enabled == true
-        if (!enabled) clearPendingAriverRequests()
-        return enabled
-    }
+    // 类加载和流读取热路径只读许可；清理在切换状态时执行，不能在查询开关时嵌套申请上下文锁。
+    private fun isCaptureEnabled(): Boolean = captureUserId != null && captureEnabledCache?.enabled == true
 
     private fun isCaptureEnabledInPersistentConfig(activeUserId: String): Boolean {
         return runCatching {

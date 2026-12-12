@@ -67,6 +67,11 @@ abstract class ModelTask : Model() {
         return state.report?.takeIf { state.startJob === job }?.activityUntilElapsedMs
     }
 
+    internal fun executionStartupStage(job: Deferred<TaskExecutionOutcome>): String? {
+        val state = taskState.get()
+        return state.report?.takeIf { state.startJob === job }?.startupStage
+    }
+
     /** 子任务映射表，存储当前任务的所有子任务 */
     private val childTaskMap: MutableMap<String, ChildModelTask> = ConcurrentHashMap()
     
@@ -241,9 +246,14 @@ abstract class ModelTask : Model() {
      */
     suspend fun run() {
         currentCoroutineContext().ensureActive()
-        TaskExecutionReport.current()?.ensureCurrent()
+        val report = TaskExecutionReport.current()
+        report?.ensureCurrent()
         if (!WorkflowRootGuard.isExecutionAllowed()) {
             throw CancellationException("必需权限或使用协议未就绪，任务已取消")
+        }
+        if (report != null) {
+            report.startupStage = "已进入模块执行"
+            Log.debug(TAG, "任务 ${getName()} ${report.startupStage}")
         }
         runSuspend()
     }
@@ -338,11 +348,8 @@ abstract class ModelTask : Model() {
         block: suspend () -> TaskExecutionOutcome,
     ): Boolean {
         val context = ApplicationHook.appContext ?: return false
-        val schedule = if (persistent) PersistentScheduleRegistry.get(scheduleId) ?: return false else null
-        if (schedule != null &&
-            (schedule.ownerUserId != ownerUserId || schedule.sessionEpoch != sessionEpoch ||
-                !PersistentScheduleRegistry.markRunning(scheduleId, source = source, expected = schedule))
-        ) return false
+        var schedule = if (persistent) PersistentScheduleRegistry.get(scheduleId) ?: return false else null
+        if (schedule?.let { it.ownerUserId != ownerUserId || it.sessionEpoch != sessionEpoch } == true) return false
         val report = TaskExecutionReport(AccountSessionIdentity(ownerUserId, sessionEpoch))
         val worker = runCatching {
             report.ensureCurrent()
@@ -357,8 +364,15 @@ abstract class ModelTask : Model() {
                         if (!AccountSessionCoordinator.isCurrentSession(ownerUserId, sessionEpoch) ||
                             ApplicationHookConstants.isOffline() || !WorkflowRootGuard.isExecutionAllowed()
                         ) throw CancellationException("persistent_child_session_unavailable")
-                        if (schedule != null && System.currentTimeMillis() > schedule.deadlineAtMs()) {
-                            PersistentScheduleRegistry.markFailed(context, scheduleId, "worker_start_after_deadline", source = source)
+                        schedule?.let { queued ->
+                            val startedAt = System.currentTimeMillis()
+                            if (!PersistentScheduleRegistry.markRunning(scheduleId, startedAt, source, expected = queued)) {
+                                return@submit
+                            }
+                            schedule = queued.withRunning(startedAt)
+                        }
+                        if (schedule?.let { System.currentTimeMillis() > it.deadlineAtMs() } == true) {
+                            PersistentScheduleRegistry.markFailed(context, scheduleId, "worker_start_after_deadline", source = source, expected = schedule)
                             Log.error(TAG, "持久任务等待执行时超过截止时间[${getName()}] id=$scheduleId")
                             return@submit
                         }
@@ -382,20 +396,20 @@ abstract class ModelTask : Model() {
                         when (outcome) {
                             TaskExecutionOutcome.SUCCESS,
                             TaskExecutionOutcome.DEFERRED -> {
-                                // FIRED 表示本次执行结束；待确认数据和下一次回查仍由模块保留。
-                                if (persistent) PersistentScheduleRegistry.markFired(context, scheduleId, source = source)
+                                // FIRED 表示本次执行结束，已登记的到期动作由所属流程继续处理。
+                                if (persistent) PersistentScheduleRegistry.markFired(context, scheduleId, source = source, expected = schedule)
                                 if (outcome == TaskExecutionOutcome.DEFERRED) {
                                     Log.record(TAG, "持久任务本次执行结束，业务待续接[${getName()}] id=$scheduleId")
                                 }
                             }
                             TaskExecutionOutcome.FAILED -> {
                                 Log.error(TAG, "持久任务执行失败[${getName()}] id=$scheduleId，详见业务错误日志")
-                                if (persistent) PersistentScheduleRegistry.markFailed(context, scheduleId, "business_execution_failed", source = source)
+                                if (persistent) PersistentScheduleRegistry.markFailed(context, scheduleId, "business_execution_failed", source = source, expected = schedule)
                             }
                             TaskExecutionOutcome.CANCELLED,
                             TaskExecutionOutcome.SKIPPED -> {
                                 Log.record(TAG, "持久任务未完成执行[${getName()}] id=$scheduleId outcome=$outcome")
-                                if (persistent) PersistentScheduleRegistry.markFailed(context, scheduleId, "execution_$outcome", source = source)
+                                if (persistent) PersistentScheduleRegistry.markFailed(context, scheduleId, "execution_$outcome", source = source, expected = schedule)
                             }
                         }
                         if (outcome != TaskExecutionOutcome.CANCELLED && outcome != TaskExecutionOutcome.SKIPPED) {
@@ -403,13 +417,13 @@ abstract class ModelTask : Model() {
                         }
                     }
                 } catch (e: CancellationException) {
-                    if (persistent) PersistentScheduleRegistry.markWorkerFailedIfActive(context, scheduleId, "worker_cancelled:${e.message}", source = source)
+                    if (persistent) PersistentScheduleRegistry.markWorkerFailedIfActive(context, scheduleId, "worker_cancelled:${e.message}", source = source, expected = schedule)
                     Log.record(TAG, "持久任务中断[${getName()}] id=$scheduleId reason=${e.message}")
                     throw e
                 } catch (t: Throwable) {
                     report.recordException()
                     Log.printStackTrace(TAG, "持久任务执行异常[${getName()}] id=$scheduleId", t)
-                    if (persistent) PersistentScheduleRegistry.markFailed(context, scheduleId, t.message ?: t.javaClass.name, source = source)
+                    if (persistent) PersistentScheduleRegistry.markFailed(context, scheduleId, t.message ?: t.javaClass.name, source = source, expected = schedule)
                 } finally {
                     lease?.close()
                     if (report.hasException) onTaskRunFailure()
@@ -417,11 +431,11 @@ abstract class ModelTask : Model() {
             }
         }.onFailure {
             Log.printStackTrace(TAG, "持久任务提交失败[${getName()}] id=$scheduleId", it)
-            if (persistent) PersistentScheduleRegistry.markWorkerFailedIfActive(context, scheduleId, "worker_submit_failed", source = source)
+            if (persistent) PersistentScheduleRegistry.markWorkerFailedIfActive(context, scheduleId, "worker_submit_failed", source = source, expected = schedule)
         }.getOrNull() ?: return false
         worker.invokeOnCompletion { error ->
             if (persistent) PersistentScheduleRegistry.markWorkerFailedIfActive(context, scheduleId,
-                "worker_completed_without_terminal_state:${error?.javaClass?.simpleName ?: "none"}", source = source)
+                "worker_completed_without_terminal_state:${error?.javaClass?.simpleName ?: "none"}", source = source, expected = schedule)
         }
         worker.start()
         return true
@@ -485,8 +499,16 @@ abstract class ModelTask : Model() {
             val predecessors = (state.predecessors + listOfNotNull(stopping)).filterNot { it.isCompleted }
             val job = scope.async(report.context, start = CoroutineStart.LAZY) {
                 report.executionJob = currentCoroutineContext()[Job]
-                predecessors.joinAll()
+                if (predecessors.isNotEmpty()) {
+                    report.startupStage = "等待 ${predecessors.size} 个前序任务退出"
+                    Log.debug(TAG, "任务 ${getName()} ${report.startupStage}")
+                    predecessors.joinAll()
+                }
+                report.startupStage = "等待模块执行队列"
+                Log.debug(TAG, "任务 ${getName()} ${report.startupStage}")
                 executionQueue.submit {
+                    report.startupStage = "已进入执行队列，检查执行条件"
+                    Log.debug(TAG, "任务 ${getName()} ${report.startupStage}")
                     report.ensureCurrent()
                     if (!WorkflowRootGuard.isExecutionAllowed()) {
                         Log.record(TAG, "必需权限或使用协议未就绪，拒绝启动任务 ${getName()}")
@@ -500,7 +522,9 @@ abstract class ModelTask : Model() {
                     try {
                         isRunning = true
                         addRunCents()
+                        report.startupStage = "发布模块运行状态"
                         startTaskRunning(runningName)
+                        report.startupStage = "已发布运行状态，等待进入模块"
                         withContext(report.context) {
                             executeMultiRoundTask(rounds)
                             ensureActive()

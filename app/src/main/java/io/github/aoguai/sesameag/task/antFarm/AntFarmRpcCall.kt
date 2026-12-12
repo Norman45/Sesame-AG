@@ -212,7 +212,7 @@ object AntFarmRpcCall {
     fun harvestProduce(farmId: String?): String {
         val args1 = (
             "[{\"canMock\":true,\"farmId\":\"" + farmId +
-                "\",\"giftType\":\"\",\"requestType\":\"NORMAL\",\"sceneCode\":\"ANTFARM\",\"source\":\"H5\",\"version\":\"" +
+                "\",\"harvestType\":\"NORMALEGG\",\"requestType\":\"NORMAL\",\"sceneCode\":\"ANTFARM\",\"source\":\"H5\",\"version\":\"" +
                 VERSION + "\"}]"
         )
         return requestString("com.alipay.antfarm.harvestProduce", args1)
@@ -235,6 +235,7 @@ object AntFarmRpcCall {
         projectId: String? = null,
         batchId: String? = null,
         targetId: String? = null,
+        businessCoinType: String = "BENE_SCORE",
     ): String {
         val hasStructuredTarget =
             !projectId.isNullOrBlank() && !batchId.isNullOrBlank() && !targetId.isNullOrBlank()
@@ -247,7 +248,7 @@ object AntFarmRpcCall {
             put("version", if (hasStructuredTarget) GAME_CENTER_VERSION else VERSION)
             if (hasStructuredTarget) {
                 put("batchId", batchId)
-                put("businessCoinType", "BENE_SCORE")
+                put("businessCoinType", businessCoinType)
                 put("cele", 1)
                 put("projectId", projectId)
                 put("targetId", targetId)
@@ -255,6 +256,12 @@ object AntFarmRpcCall {
         }
         return requestString("com.alipay.antfarm.donation", JSONArray().put(args).toString())
     }
+
+    fun getSoldByProjectInfo(projectId: String): String = requestString(
+        "com.alipay.antfarm.getSoldByProjectInfo",
+        JSONArray().put(JSONObject().put("projectId", projectId).put("requestType", "NORMAL")
+            .put("sceneCode", "ANTFARM").put("source", "ANTFARM").put("version", GAME_CENTER_VERSION)).toString(),
+    )
 
     @JvmStatic
     fun donationToLoveChickenProject(
@@ -437,16 +444,21 @@ object AntFarmRpcCall {
         return requestString("com.alipay.antfarm.useFarmTool", args1)
     }
 
-    /** 查询指定数字公仔的获得状态，响应含 dollInfoVO(acquired/achievementId) 与 dollTool 补签卡库存 */
     @JvmStatic
-    fun queryAntfarmDoll(dollId: String?): String {
-        val args1 =
-            (
-                "[{\"dollId\":\"" + dollId + "\",\"requestType\":\"NORMAL\",\"sceneCode\":\"ANTFARM\",\"source\":\"H5\",\"version\":\"" +
-                    VERSION + "\"}]"
-            )
-        return requestString("com.alipay.antfarm.queryAntfarmDoll", args1)
-    }
+    fun queryExpiredAchievementsInfoV2(): String = requestString(
+        "com.alipay.antfarm.queryExpiredAchievementsInfoV2",
+        JSONArray().put(JSONObject().put("requestType", "NORMAL").put("sceneCode", "ANTFARM")
+            .put("source", "H5").put("version", VERSION)).toString(),
+    )
+
+    /** 查询指定数字公仔的获得状态与当前账号补签卡库存。 */
+    @JvmStatic
+    fun queryAntfarmDoll(dollId: String?): String = requestString(
+        "com.alipay.antfarm.queryAntfarmDoll",
+        JSONArray().put(JSONObject().put("dollId", dollId).put("userId", UserMap.currentUid)
+            .put("requestType", "NORMAL").put("sceneCode", "ANTFARM").put("source", "H5")
+            .put("version", VERSION)).toString(),
+    )
 
     @JvmStatic
     fun rankingList(pageStartSum: Int): String {
@@ -753,51 +765,7 @@ object AntFarmRpcCall {
             }).toString(),
         )
 
-    fun doSceneTask(
-        bizKey: String,
-        taskSceneCode: String,
-        originalFailure: TaskFlowActionResult,
-        sceneCode: String,
-        source: String,
-        onFailure: (JSONObject) -> TaskFlowActionResult,
-    ): TaskFlowActionResult {
-        val rpc = "AntFarmRpcCall.doFarmTask"
-        val originalDetail = "originalRpc=${originalFailure.rpc} originalCode=${originalFailure.code} originalRaw=${originalFailure.raw}"
-        val raw = doFarmTask(bizKey, taskSceneCode, "RPC", sceneCode, source)
-        val response = JsonUtil.parseJSONObjectOrNull(raw) ?: return TaskFlowActionResult.failure(
-            TaskRpcFailureType.RETRYABLE_RPC,
-            message = "场景任务请求返回空或无法解析",
-            rpc = rpc,
-            raw = raw,
-            detail = originalDetail,
-            continueCurrentRoundOnFailure = true,
-        ).copy(refreshAfterAction = true)
-        if (!ResChecker.checkRes(TAG, response)) {
-            val failure = onFailure(response).copy(
-                rpc = rpc, raw = raw, refreshAfterAction = true, detail = originalDetail,
-            )
-            if (failure.code == "1009" || failure.code == "331") {
-                return failure.copy(failureType = TaskRpcFailureType.BUSINESS_LIMIT)
-            }
-            if (failure.code == "400000040") {
-                return failure.copy(
-                    failureType = TaskRpcFailureType.NON_RETRYABLE_INVALID,
-                    continueCurrentRoundOnFailure = true,
-                    stopCurrentRound = false,
-                )
-            }
-            // 保留失败语义；后续列表确认进展时由统一任务执行流程消解失败。
-            return failure
-        }
-        return TaskFlowActionResult.defer(
-            DeferredReason.STATE_CONFIRMATION,
-            message = "场景任务已受理，等待所属任务列表确认",
-            rpc = rpc,
-            raw = raw,
-            detail = "$originalDetail sceneCode=$sceneCode source=$source taskSceneCode=$taskSceneCode bizKey=$bizKey",
-            refreshAfterAction = true,
-        )
-    }
+    // 警告：原任务 RPC 失败后禁止调用 doFarmTask 换接口补提；只保留正常业务直接调用。
 
     @JvmStatic
     fun queryTabVideoUrl(): String =
@@ -1772,9 +1740,9 @@ object AntFarmRpcCall {
     }
 
     @JvmStatic
-    fun getMallHome(): String {
+    fun getMallHome(startIndex: Int = 0): String {
         val data =
-            "[{\"bizType\":\"ANTFARM_GAME_CENTER\",\"pageSize\":10,\"requestType\":\"NORMAL\",\"sceneCode\":\"ANTFARM\",\"source\":\"H5\",\"startIndex\":0}]"
+            "[{\"bizType\":\"ANTFARM_GAME_CENTER\",\"pageSize\":10,\"requestType\":\"NORMAL\",\"sceneCode\":\"ANTFARM\",\"source\":\"H5\",\"startIndex\":$startIndex}]"
         return requestString("com.alipay.charitygamecenter.getMallHome", data)
     }
 
@@ -2028,18 +1996,6 @@ object AntFarmRpcCall {
     }
 
     @JvmStatic
-    fun queryCompetitionEntranceInfo(): String {
-        val args =
-            JSONObject().apply {
-                put("requestType", "NORMAL")
-                put("sceneCode", "ANTFARM")
-                put("source", "H5")
-                put("version", VERSION)
-            }
-        return RequestManager.requestString("com.alipay.antfarm.queryCompetitionEntranceInfo", "[$args]")
-    }
-
-    @JvmStatic
     fun enterDonationCompetitionRank(): String {
         val args =
             JSONObject().apply {
@@ -2141,18 +2097,4 @@ object AntFarmRpcCall {
         return RequestManager.requestString("com.alipay.antfarm.receiveDonationLevelReward", "[$args]")
     }
 
-    @JvmStatic
-    fun receiveDonationCompetitionProgressAward(): String {
-        val args =
-            JSONObject().apply {
-                put("requestType", "NORMAL")
-                put("sceneCode", "ANTFARM")
-                put("source", "H5")
-                put("version", VERSION)
-            }
-        return RequestManager.requestString(
-            "com.alipay.antfarm.receiveDonationCompetitionProgressAward",
-            "[$args]",
-        )
-    }
 }

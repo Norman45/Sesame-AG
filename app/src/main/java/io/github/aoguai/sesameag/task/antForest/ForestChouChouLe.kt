@@ -249,7 +249,7 @@ class ForestChouChouLe(private val charityWaterEnabled: Boolean = false) {
                     }
 
                 if (!lotteryHandled) {
-                    Log.forest("${s.name} 抽奖闭环未完成，保留后续重试")
+                    Log.forest("${s.name} 抽奖未完成，等待重试")
                     return@runCatching
                 }
 
@@ -550,7 +550,6 @@ class ForestChouChouLe(private val charityWaterEnabled: Boolean = false) {
     ) : TaskFlowAdapter {
         override val moduleName: String = FOREST_BLACKLIST_MODULE
         override val flowName: String = scene.name
-        override val nonRetryableActionFlagPrefix: String = StatusFlags.FLAG_ANTFOREST_CHOUCHOULE_ACTION_STOP_PREFIX
         override val continueCurrentRoundOnRetryableFailure: Boolean = true
 
         override fun query(): JSONObject = fetchFreshTaskList(scene) ?: JSONObject().put("success", false).put("message", "任务列表返回空")
@@ -581,7 +580,7 @@ class ForestChouChouLe(private val charityWaterEnabled: Boolean = false) {
                         type = taskType,
                         sceneCode = sceneCode,
                         blacklistKeys = listOf(taskType).filter { it.isNotBlank() },
-                        progress = "$rightsTimes/$rightsTimesLimit",
+                        progress = "$rightsTimes/$rightsTimesLimit received=${taskRights.optString("alreadyReceiveAwardCount")}",
                         current = rightsTimes,
                         limit = rightsTimesLimit.takeIf { it > 0 },
                         raw =
@@ -610,13 +609,34 @@ class ForestChouChouLe(private val charityWaterEnabled: Boolean = false) {
                 }
 
                 TaskStatus.RECEIVED.name, "HAS_RECEIVED", "DONE", "COMPLETED" -> {
-                    TaskFlowPhase.TERMINAL
+                    if (item.current != null && item.limit != null && item.current < item.limit) {
+                        if (requiresExternalBusinessAction(item)) TaskFlowPhase.BUSINESS_ACTION else TaskFlowPhase.READY_TO_COMPLETE
+                    } else TaskFlowPhase.TERMINAL
                 }
 
                 else -> {
                     TaskFlowPhase.UNKNOWN
                 }
             }
+
+        override fun hasProgress(previous: TaskFlowItem, current: TaskFlowItem): Boolean =
+            previous.current != null && current.current != null && current.current > previous.current
+
+        override fun isPendingActionResolved(
+            item: TaskFlowItem,
+            action: TaskFlowAction,
+            response: JSONObject,
+            items: List<TaskFlowItem>,
+            submitted: JSONObject?,
+        ): Boolean? {
+            if (action != TaskFlowAction.RECEIVE) return null
+            val refreshed = items.firstOrNull { isSameTask(item, it) } ?: return null
+            val before = item.raw?.optJSONObject("taskInfo")?.optJSONObject("taskRights")
+                ?.optString("alreadyReceiveAwardCount")?.toIntOrNull() ?: return null
+            val after = refreshed.raw?.optJSONObject("taskInfo")?.optJSONObject("taskRights")
+                ?.optString("alreadyReceiveAwardCount")?.toIntOrNull() ?: return null
+            return after > before
+        }
 
         override fun complete(item: TaskFlowItem): TaskFlowActionResult {
             val taskBaseInfo = taskBaseInfo(item) ?: return missingTaskData(item, "complete")
@@ -671,7 +691,7 @@ class ForestChouChouLe(private val charityWaterEnabled: Boolean = false) {
                         detail = actionDetail(item, TaskFlowAction.COMPLETE),
                     )
                 }
-                Log.forest("${scene.name} 时长上报已接受: ${item.title}，继续原任务完成闭环")
+                Log.forest("${scene.name} 时长已上报: ${item.title}")
             }
             val exchangeDrawTask = isExchangeDrawTask(item)
             val response =
@@ -701,12 +721,7 @@ class ForestChouChouLe(private val charityWaterEnabled: Boolean = false) {
                         "AntForestRpcCall.finishTaskopengreen"
                     },
             )
-            val completedAction = if (!exchangeDrawTask && actionResult.code == "400000040" && item.sceneCode.isNotBlank()) {
-                AntFarmRpcCall.doSceneTask(item.type, item.sceneCode, actionResult, sceneCode = item.sceneCode, source = "ADBASICLIB") { fallback ->
-                    handleActionResponse(item, fallback, TaskFlowAction.COMPLETE, "AntFarmRpcCall.doFarmTask")
-                }
-            } else actionResult
-            return completedAction
+            return actionResult
         }
 
         override fun receive(item: TaskFlowItem): TaskFlowActionResult {
@@ -730,7 +745,13 @@ class ForestChouChouLe(private val charityWaterEnabled: Boolean = false) {
         override fun actionKey(
             item: TaskFlowItem,
             action: TaskFlowAction,
-        ): String = "${action.logName}:${item.sceneCode}#${item.type}:${item.current ?: 0}"
+        ): String {
+            val progress = if (action == TaskFlowAction.RECEIVE) {
+                item.raw?.optJSONObject("taskInfo")?.optJSONObject("taskRights")?.optString("alreadyReceiveAwardCount")
+                    ?: item.current?.toString().orEmpty()
+            } else item.current?.toString().orEmpty()
+            return "${action.logName}:${item.sceneCode}#${item.type}:$progress"
+        }
 
         override fun afterSuccess(
             item: TaskFlowItem,
@@ -796,15 +817,14 @@ class ForestChouChouLe(private val charityWaterEnabled: Boolean = false) {
 
                 response.isTaskRightsLimitReached() -> {
                     val message = response.taskResultDesc().ifBlank { "任务权益次数已达上限" }
-                    Log.forest(
-                        "${scene.name} ${item.title} 权益次数已达上限，延后当前任务[code=${response.taskResultCode()}]",
-                    )
-                    return TaskFlowActionResult.defer(
-                        deferredReason = DeferredReason.CAPACITY_LIMIT,
-                        message = "$message [code=${response.taskResultCode()}]",
+                    return TaskFlowActionResult.failure(
+                        failureType = TaskRpcFailureType.BUSINESS_LIMIT,
+                        code = response.taskResultCode(),
+                        message = message,
                         rpc = rpc,
                         raw = response.toString(),
                         detail = actionDetail(item, action),
+                        continueCurrentRoundOnFailure = true,
                     )
                 }
 
@@ -820,8 +840,10 @@ class ForestChouChouLe(private val charityWaterEnabled: Boolean = false) {
                 }
 
                 response.check() -> {
-                    val actionName = if (action == TaskFlowAction.RECEIVE) "奖励领取请求已受理" else "任务提交请求已受理"
-                    Log.forest("${scene.name} $actionName: ${item.title}，等待任务列表确认")
+                    val awardIncreased = response.optInt("incAwardCount") > 0 ||
+                        (response.optJSONObject("finishAwardResultVO")?.optInt("deltaAwardCount") ?: 0) > 0
+                    val actionName = if (awardIncreased) "奖励已增加" else if (action == TaskFlowAction.RECEIVE) "奖励领取请求已受理" else "任务提交请求已受理"
+                    Log.forest("${scene.name} $actionName: ${item.title}，刷新任务列表")
                     return TaskFlowActionResult.defer(
                         deferredReason = DeferredReason.STATE_CONFIRMATION,
                         message = "${action.logName}已返回成功，等待${scene.name}任务列表确认",
@@ -829,6 +851,7 @@ class ForestChouChouLe(private val charityWaterEnabled: Boolean = false) {
                         raw = response.toString(),
                         detail = actionDetail(item, action),
                         refreshAfterAction = true,
+                        progressChanged = awardIncreased,
                     )
                 }
 

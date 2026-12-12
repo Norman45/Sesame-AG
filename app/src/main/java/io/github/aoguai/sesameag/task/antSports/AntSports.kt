@@ -36,6 +36,7 @@ import io.github.aoguai.sesameag.model.modelFieldExt.StringModelField
 import io.github.aoguai.sesameag.task.AnswerAI.AnswerAI
 import io.github.aoguai.sesameag.task.ModelTask
 import io.github.aoguai.sesameag.task.TaskCommon
+import io.github.aoguai.sesameag.task.TaskExecutionOutcome
 import io.github.aoguai.sesameag.task.TaskExecutionReport
 import io.github.aoguai.sesameag.task.common.DeferredReason
 import io.github.aoguai.sesameag.task.common.TaskFlowExecutionState
@@ -68,9 +69,12 @@ import io.github.aoguai.sesameag.util.maps.IdMapManager
 import io.github.aoguai.sesameag.util.maps.SportsEnergyExchangeMap
 import io.github.aoguai.sesameag.util.maps.UserMap
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runInterruptible
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.text.SimpleDateFormat
@@ -97,6 +101,7 @@ import kotlin.math.min
  */
 @SuppressLint("DefaultLocale")
 class AntSports : ModelTask() {
+    private val taskWorkflowQueue = SerialTaskQueue()
 
     companion object {
         /** @brief 日志 TAG */
@@ -313,9 +318,13 @@ class AntSports : ModelTask() {
     private lateinit var walkReviveSteps: BooleanModelField
     private lateinit var walkReviveTask: BooleanModelField
     private lateinit var receiveCoinAssetField: BooleanModelField
-    internal lateinit var donateCharityCoin: BooleanModelField
-    private lateinit var donateCharityCoinType: ChoiceModelField
-    private lateinit var donateCharityCoinAmount: IntegerModelField
+    internal lateinit var threeHoursDonate: BooleanModelField
+    internal lateinit var threeHoursDonateTier: ChoiceModelField
+    internal lateinit var threeHoursDonateCount: IntegerModelField
+    internal lateinit var threeHoursVote: BooleanModelField
+    internal lateinit var threeHoursVoteStrategy: ChoiceModelField
+    internal lateinit var threeHoursWish: BooleanModelField
+    internal lateinit var threeHoursSteps: BooleanModelField
     internal lateinit var minExchangeCount: IntegerModelField
     internal lateinit var earliestSyncStepTime: HourOfDayModelField
     private lateinit var latestExchangeTime: HourOfDayModelField
@@ -379,7 +388,7 @@ class AntSports : ModelTask() {
         )
         modelFields.addField(
             BooleanModelField("walkCustomPath", "行走路线 | 开启自定义路线", false).withDesc(
-                "改为使用“行走路线 | 自定义路线代码”，不再按主题自动选线。需开启“行走路线 | 开启”。"
+                "使用“行走路线 | 自定义路线代码”指定路线，需开启“行走路线 | 开启”。"
             ).also { walkCustomPath = it }
         )
         modelFields.addField(
@@ -401,7 +410,7 @@ class AntSports : ModelTask() {
                 "walkPathIds",
                 "行走路线 | 自定义路线ID列表",
                 ""
-            ).withDesc("新版路线 ID 列表，支持逗号、空格或换行分隔；非空时作为用户显式指定的选择/加入范围。").also { walkPathIds = it }
+            ).withDesc("限定可选择或加入的新版路线 ID，多个 ID 用逗号、空格或换行分隔。").also { walkPathIds = it }
         )
         modelFields.addField(
             BooleanModelField("walkThemeLoop", "行走路线 | 主题循环", false).withDesc(
@@ -410,7 +419,7 @@ class AntSports : ModelTask() {
         )
         modelFields.addField(
             BooleanModelField("walkRouteLoop", "行走路线 | 路线循环", false).withDesc(
-                "开启后只循环当前路线；没有当前路线时仅使用显式配置路线，不会回退主题首条路线。"
+                "重复行走当前路线；没有当前路线时使用已配置的路线。"
             ).also { walkRouteLoop = it }
         )
         modelFields.addField(
@@ -435,14 +444,14 @@ class AntSports : ModelTask() {
                 "sportsEnergyBubble",
                 "运动球 | 开启",
                 false
-            ).withDesc("处理首页推荐的运动球任务，可能需要滑块验证，不包含任务面板任务。").also { sportsEnergyBubble = it }
+            ).withDesc("完成首页推荐的运动球任务，可能需要滑块验证。").also { sportsEnergyBubble = it }
         )
         modelFields.addField(
             BooleanModelField(
                 "sportsEnergyExchange",
                 "运动 | 能量兑换",
                 false
-            ).withDesc("刷新“运动 | 能量兑换列表”；仅纯能量虚拟权益自动兑换，实付/商品/下单链路只提醒。").also { sportsEnergyExchange = it }
+            ).withDesc("自动兑换所选的纯能量虚拟权益；实付或下单商品需手动处理。").also { sportsEnergyExchange = it }
         )
         modelFields.addField(
             SelectModelField(
@@ -457,28 +466,25 @@ class AntSports : ModelTask() {
         // 首页金币 & 捐步
         modelFields.addField(
             BooleanModelField("receiveCoinAsset", "能量气球 | 收取", false).withDesc(
-                "收取首页可领取的能量气球或运动币资源；关闭后不会在运动任务完成后顺带收取。"
+                "收取首页的能量气球和运动币。"
             ).also { receiveCoinAssetField = it }
         )
-        modelFields.addField(
-            BooleanModelField("donateCharityCoin", "能量气球 | 捐赠", false).withDesc(
-                "自动把能量气球捐给公益项目。"
-            ).also { donateCharityCoin = it }
-        )
-        modelFields.addField(
-            ChoiceModelField(
-                "donateCharityCoinType",
-                "能量气球 | 捐赠方式",
-                DonateCharityCoinType.ONE,
-                DonateCharityCoinType.nickNames
-            ).withDesc("控制只捐一个项目还是继续处理更多项目。需开启“能量气球 | 捐赠”。").also { donateCharityCoinType = it }
-        )
-        modelFields.addField(
-            IntegerModelField("donateCharityCoinAmount", "能量气球 | 单次捐赠数量", 100, 1, 100000).withDesc(
-                "每次捐赠的能量气球数量。需开启“能量气球 | 捐赠”。"
-            )
-                .also { donateCharityCoinAmount = it }
-        )
+        modelFields.addField(BooleanModelField("threeHoursDonate", "人人3小时 | 健康能量捐赠", false)
+            .also { threeHoursDonate = it })
+        modelFields.addField(ChoiceModelField("threeHoursDonateTier", "人人3小时 | 捐赠档位", 0,
+            arrayOf("第一档", "第二档", "第三档")).withDesc("按项目当前提供的档位捐赠。")
+            .also { threeHoursDonateTier = it })
+        modelFields.addField(IntegerModelField("threeHoursDonateCount", "人人3小时 | 每日捐赠次数", 1, -1, 10_000_000)
+            .withDesc("-1 持续捐赠，成功捐赠不再发放公益时奖励时停止当天自动捐赠；0 不捐赠。")
+            .also { threeHoursDonateCount = it })
+        modelFields.addField(BooleanModelField("threeHoursVote", "人人3小时 | 今日热议投票", false)
+            .also { threeHoursVote = it })
+        modelFields.addField(ChoiceModelField("threeHoursVoteStrategy", "人人3小时 | 投票策略", 0,
+            arrayOf("随机", "选择人数最多", "第一项", "第二项")).also { threeHoursVoteStrategy = it })
+        modelFields.addField(BooleanModelField("threeHoursWish", "人人3小时 | 天天正能量心愿助力", false)
+            .also { threeHoursWish = it })
+        modelFields.addField(BooleanModelField("threeHoursSteps", "人人3小时 | 捐步", false)
+            .also { threeHoursSteps = it })
 
         // 健康岛任务
         modelFields.addField(
@@ -616,6 +622,10 @@ class AntSports : ModelTask() {
         }
     }
 
+    override suspend fun runSuspend() {
+        taskWorkflowQueue.submit { super.runSuspend() }
+    }
+
     /**
      * @brief 任务主入口
      */
@@ -655,6 +665,9 @@ class AntSports : ModelTask() {
             if (ApplicationHookConstants.isOffline()) return
 
             runRouteWorkflow()
+            if (ApplicationHookConstants.isOffline()) return
+
+            ThreeHours.run(this)
             if (ApplicationHookConstants.isOffline()) return
 
             // 文体中心
@@ -742,14 +755,6 @@ class AntSports : ModelTask() {
                     } else {
                         data.getJSONArray("itemVOList")
                     }
-                    if (itemList.length() == 0) {
-                        if (hasMore) {
-                            Log.sports("运动能量兑换🎁当前分类返回空商品页，结束该分类分页[categoryType=$categoryType,pageNum=$pageNum,hasMore=true]")
-                        }
-                        session.commit(JSONObject().put("categoryIndex", categoryIndex + 1).put("pageNum", 1),
-                            itemCount = 0, nextLabel = "当前分类结束，继续后续分类或保存完整列表")
-                        break
-                    }
                     val seenCount = seenItemIds.size
                     for (i in 0 until itemList.length()) {
                         val item = itemList.getJSONObject(i)
@@ -763,7 +768,7 @@ class AntSports : ModelTask() {
                             itemList.length(), "当前分类结束，继续后续分类或保存完整列表")
                         break
                     }
-                    check(seenItemIds.size > seenCount) {
+                    check(itemList.length() == 0 || seenItemIds.size > seenCount) {
                         "运动能量兑换分页未前进: categoryType=$categoryType pageNum=$pageNum count=${itemList.length()} hasMore=true"
                     }
                     adSession = data.optString("adSession", adSession)
@@ -1193,7 +1198,8 @@ class AntSports : ModelTask() {
         extraPayload: JSONObject = JSONObject()
     ): Boolean {
         val context = ApplicationHook.appContext ?: return false
-        if (triggerAtMs <= System.currentTimeMillis()) return false
+        // 同步确认在提交后立即登记，到期窗口由持久调度按原触发时间与容差处理。
+        if (group != SYNC_STEP_CONFIRM_CHILD_TASK_ID && triggerAtMs <= System.currentTimeMillis()) return false
         return try {
             val ownerUserId = AccountSessionCoordinator.currentUserId()?.takeIf { it.isNotBlank() }
                 ?: UserMap.currentUid?.takeIf { it.isNotBlank() }
@@ -1266,6 +1272,29 @@ class AntSports : ModelTask() {
                 source = "sports_disabled:$source",
             )
             return true
+        }
+        if (group == "threeHours") {
+            if (BaseModel.modelSleepTime.isActive(System.currentTimeMillis()) || isEnergyOnlyModeNow()) {
+                val deferred = PersistentScheduleRegistry.rescheduleDeferred(ApplicationHook.appContext, scheduleId,
+                    "sports_three_hours_time_window")
+                Log.sports(if (deferred) "人人3小时当前处于休眠或只收能量时段，已延后投递"
+                    else "人人3小时投递等待已结束，保留业务状态等待下次运动任务")
+                return true
+            }
+            return executePersistentChild(
+                scheduleId = scheduleId,
+                ownerUserId = currentOwnerUserId,
+                sessionEpoch = payloadSessionEpoch,
+                source = "sports_three_hours:$source",
+                workflowQueue = taskWorkflowQueue,
+            ) {
+                if (!isEnable()) return@executePersistentChild TaskExecutionOutcome.SKIPPED
+                if (isEnergyOnlyModeNow()) {
+                    ThreeHours.resumeLater(this, "公益流程等待只收能量时段结束")
+                    return@executePersistentChild TaskExecutionOutcome.DEFERRED
+                }
+                runInterruptible(Dispatchers.IO) { ThreeHours.run(this@AntSports) }
+            }
         }
         val worker =
             runCatching {
@@ -1417,7 +1446,7 @@ class AntSports : ModelTask() {
                                 )
                             }
                         } else {
-                            Log.sports("主动同步入口未匹配，保留 readDailyStep Hook 等待运动页读取[原始=${originStep}步, 目标=${targetStep}步]"
+                            Log.sports("主动同步未成功，保留 readDailyStep Hook 等待运动页读取[原始=${originStep}步, 目标=${targetStep}步]"
                             )
                         }
                     } catch (t: Throwable) {
@@ -1632,9 +1661,12 @@ class AntSports : ModelTask() {
         )
 
         for (className in candidateClassNames) {
-            val rpcManagerClass = runCatching { loader.loadClass(className) }.getOrNull() ?: continue
+            val rpcManagerClass = runCatching { loader.loadClass(className) }
+                .onFailure { Log.printStackTrace(TAG, "主动同步类加载失败[class=$className]", it) }
+                .getOrNull() ?: continue
             val syncMethods = findSyncStepMethods(rpcManagerClass)
             if (syncMethods.isEmpty()) {
+                Log.sports("主动同步方法未匹配[class=$className]")
                 continue
             }
 
@@ -1644,9 +1676,14 @@ class AntSports : ModelTask() {
                 } else {
                     collectRpcManagerInstances(rpcManagerClass)
                 }
+                if (targets.isEmpty()) {
+                    Log.sports("主动同步未取得可用实例[method=$method]")
+                    continue
+                }
 
                 for (target in targets) {
                     if (invokeSyncStepMethod(method, target, step)) {
+                        Log.sports("主动同步调用返回成功[method=$method, 目标=${step}步]，等待服务端确认")
                         return true
                     }
                 }
@@ -1709,7 +1746,13 @@ class AntSports : ModelTask() {
             val instanceField = clazz.getDeclaredField("INSTANCE")
             if (Modifier.isStatic(instanceField.modifiers)) {
                 instanceField.isAccessible = true
-                instances.add(instanceField.get(null))
+                val instance = instanceField.get(null)
+                instances.add(instance)
+                if (instance == null) Log.sports("主动同步实例字段为空[class=${clazz.name}, field=INSTANCE]")
+            }
+        }.onFailure {
+            if (it !is NoSuchFieldException) {
+                Log.printStackTrace(TAG, "主动同步实例字段读取失败[class=${clazz.name}, field=INSTANCE]", it)
             }
         }
 
@@ -1724,7 +1767,12 @@ class AntSports : ModelTask() {
             .forEach { method ->
                 runCatching {
                     method.isAccessible = true
-                    instances.add(method.invoke(null))
+                    val instance = method.invoke(null)
+                    instances.add(instance)
+                    if (instance == null) Log.sports("主动同步实例工厂返回空值[method=$method]")
+                }.onFailure {
+                    Log.printStackTrace(TAG, "主动同步实例工厂调用失败[method=$method]",
+                        (it as? InvocationTargetException)?.targetException ?: it)
                 }
             }
 
@@ -1732,6 +1780,11 @@ class AntSports : ModelTask() {
             val constructor = clazz.getDeclaredConstructor()
             constructor.isAccessible = true
             instances.add(constructor.newInstance())
+        }.onFailure {
+            if (it !is NoSuchMethodException) {
+                Log.printStackTrace(TAG, "主动同步实例构造失败[class=${clazz.name}]",
+                    (it as? InvocationTargetException)?.targetException ?: it)
+            }
         }
 
         return instances.filterNotNull()
@@ -1746,10 +1799,17 @@ class AntSports : ModelTask() {
             }
             val result = method.invoke(target, stepArg, false, "system")
             when (result) {
-                is Boolean -> result
-                null -> method.returnType == Void.TYPE
+                is Boolean -> result.also {
+                    if (!it) Log.sports("主动同步调用返回 false[method=$method, 目标=${step}步]")
+                }
+                null -> (method.returnType == Void.TYPE).also {
+                    if (!it) Log.sports("主动同步调用返回空结果[method=$method, 目标=${step}步]")
+                }
                 else -> true
             }
+        }.onFailure {
+            Log.printStackTrace(TAG, "主动同步调用异常[method=$method, 目标=${step}步]",
+                (it as? InvocationTargetException)?.targetException ?: it)
         }.getOrDefault(false)
     }
 
@@ -1888,7 +1948,7 @@ class AntSports : ModelTask() {
             }
             if (unsupportedLoggedKeys.add("${item.status}:$taskId:$unsupportedReason")) {
                 Log.sports(
-                    "运动任务面板[结构化闭环参数不足，保留后续服务端查询] ${item.title}" +
+                    "运动任务面板[执行参数不足，跳过] ${item.title}" +
                         "(taskId=$taskId, status=${item.status}, reason=$unsupportedReason)",
                 )
             }
@@ -2306,7 +2366,7 @@ class AntSports : ModelTask() {
             return true
         } catch (t: Throwable) {
             if (t is CancellationException || t is InterruptedException) throw t
-            Log.printStackTrace(TAG, "运动问答绿色能量闭环未完成，保留后续处理", t)
+            Log.printStackTrace(TAG, "运动问答绿色能量领取未完成", t)
             return false
         }
     }
@@ -2394,20 +2454,20 @@ class AntSports : ModelTask() {
             return null
         }
         if (taskType == "SETTLEMENT") {
-            return "SETTLEMENT结算任务无自动闭环"
+            return "SETTLEMENT 结算任务需手动完成"
         }
         if (taskAction.equals("SHOW_AD", ignoreCase = true)) {
             val hasCompleteTaskClosure = !resolveSportsPanelCompleteRequestTaskType(taskDetail, taskAction).isNullOrBlank()
             val hasAdFinishClosure = taskDetail.optBoolean("adTask", false) &&
                 resolveSportsPanelAdTaskBizId(taskDetail).isNotBlank()
-            return if (hasCompleteTaskClosure || hasAdFinishClosure) null else "SHOW_AD缺少taskType或bizId闭环参数"
+            return if (hasCompleteTaskClosure || hasAdFinishClosure) null else "SHOW_AD 缺少taskType或bizId参数"
         }
         if (!taskAction.equals("JUMP", ignoreCase = true)) {
             return "未知taskAction=$taskAction"
         }
         if (taskDetail.optBoolean("adTask", false)) {
             return if (resolveSportsPanelAdTaskBizId(taskDetail).isBlank()) {
-                "广告任务缺少bizId闭环参数"
+                "广告任务缺少bizId参数"
             } else {
                 null
             }
@@ -2503,7 +2563,7 @@ class AntSports : ModelTask() {
                 return TaskFlowActionResult.failure(
                     failureType = TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW,
                     code = "MISSING_STRUCTURED_CLOSURE_PARAMETER",
-                    message = "当前任务不具备自动完成闭环",
+                    message = "暂不支持自动完成该任务",
                     rpc = "SportsPanelTaskFlowAdapter.complete",
                     detail = "taskId=$taskId taskName=$taskName reason=$unsupportedReason"
                 )
@@ -2556,27 +2616,7 @@ class AntSports : ModelTask() {
             } else {
                 val errorCode = extractSportsRpcErrorCode(result)
                 val errorMsg = extractSportsRpcErrorMessage(result)
-                val sceneCode = taskDetail.optString("sceneCode")
-                if (errorCode == "400000040" && sceneCode.isNotBlank()) {
-                    val failure = TaskFlowActionResult.failure(
-                        failureType = classifySportsTaskFailure(result),
-                        code = errorCode,
-                        message = errorMsg,
-                        rpc = if (useAdTaskFinishRpc) "AntSportsRpcCall.finishAdTask" else "AntSportsRpcCall.completeTask",
-                        raw = result.toString(),
-                        detail = "progress=$progressText",
-                    )
-                    return AntFarmRpcCall.doSceneTask(taskId, sceneCode, failure, sceneCode = sceneCode, source = taskDetail.optString("source").ifBlank { "H5" }) { fallback ->
-                        TaskFlowActionResult.failure(
-                            failureType = classifySportsTaskFailure(fallback),
-                            code = extractSportsRpcErrorCode(fallback),
-                            message = extractSportsRpcErrorMessage(fallback),
-                            rpc = "AntFarmRpcCall.doFarmTask",
-                            raw = fallback.toString(),
-                            stopCurrentRound = shouldTemporarilyStopSportsTask(extractSportsRpcErrorCode(fallback)),
-                        )
-                    }
-                }
+                // 原 RPC 失败即按失败收尾，不能换场景接口重新提交。
                 val completeSource = when {
                     useVerifiedNewCompleteRpc -> "AntSportsRpcCall.completeTask"
                     useAdTaskFinishRpc -> "AntSportsRpcCall.finishAdTask"
@@ -2762,7 +2802,7 @@ class AntSports : ModelTask() {
                     source = "adtask.finish"
                 )
             }
-            Log.sports("运动首页任务[广告闭环参数缺失，跳过：taskId=$taskId，taskType=$taskType]")
+            Log.sports("运动首页任务[广告参数缺失，跳过：taskId=$taskId，taskType=$taskType]")
             return null
         }
         return SportsHomeTaskCompletionResult(
@@ -2909,9 +2949,10 @@ class AntSports : ModelTask() {
     }
 
     private fun blacklistClassifiedSportsTask(taskId: String, errorCode: String) {
-        if (taskId.isBlank()) {
+        if (taskId.isBlank() || ApplicationHookConstants.isOffline()) {
             return
         }
+        TaskExecutionReport.current()?.ensureCurrent()
         if (errorCode.isNotBlank()) {
             TaskBlacklist.autoAddToBlacklist(
                 SPORTS_TASK_BLACKLIST_MODULE,
@@ -3416,7 +3457,7 @@ class AntSports : ModelTask() {
 
                     if (closure != SportsHomeBubbleClosure.SUPPORTED) {
                         blacklistClassifiedSportsTask(taskId, "UNSUPPORTED_NO_CLOSURE")
-                        Log.sports("运动首页任务[结构化无闭环，已加入自动跳过列表(黑名单)：$taskName，taskId=$taskId，reason=$closure]")
+                        Log.sports("运动首页任务[已加入跳过列表：$taskName，taskId=$taskId，reason=$closure]")
                         continue
                     }
 
@@ -3675,7 +3716,7 @@ class AntSports : ModelTask() {
         try {
             val config = buildRouteConfig()
             val userPathSnapshots = queryUserPathSnapshots() ?: run {
-                Log.sports("行走路线🚶🏻‍♂️用户路线历史查询未确认，本轮继续使用服务端路线详情闭环")
+                Log.sports("行走路线🚶🏻‍♂️历史查询失败，使用路线详情")
                 linkedMapOf<String, UserPathSnapshot>()
             }
             var lastTerminalJoinRouteKey: String? = null
@@ -3715,7 +3756,7 @@ class AntSports : ModelTask() {
                     userPathSnapshots = userPathSnapshots,
                 )
                 if (decision == null) {
-                    Log.sports("行走路线🚶🏻‍♂️当前没有可继续闭环的路线")
+                    Log.sports("行走路线🚶🏻‍♂️暂无可继续行走的路线")
                     return
                 }
 
@@ -3750,6 +3791,19 @@ class AntSports : ModelTask() {
                 if (!joinPath(decision.candidate.pathId)) {
                     return
                 }
+                val joinedPathData = fetchRoutePathData(decision.candidate.pathId) ?: return
+                if (joinedPathData.optJSONObject("userPathStep")?.optString("pathId") != decision.candidate.pathId) {
+                    Log.error(TAG, "加入后返回不同路线[pathId=${decision.candidate.pathId}] raw=$joinedPathData")
+                    return
+                }
+                when (executeCurrentRouteWalk(joinedPathData)) {
+                    RouteWalkOutcome.MOVED, RouteWalkOutcome.COMPLETED -> {
+                        repeatedTerminalJoinCount = 0
+                        lastTerminalJoinRouteKey = null
+                    }
+                    RouteWalkOutcome.NO_STEPS -> if (!tryReviveRouteSteps(config, joinedPathData)) return
+                    RouteWalkOutcome.STOP -> return
+                }
             }
         } catch (t: Throwable) {
             Log.printStackTrace(TAG, "walk err:", t)
@@ -3770,19 +3824,24 @@ class AntSports : ModelTask() {
             @SuppressLint("SimpleDateFormat") val sdf = SimpleDateFormat("yyyy-MM-dd")
             val jo = JSONObject(AntSportsRpcCall.walkGo(sdf.format(date), pathId, useStepCount))
             if (isSportsRpcSuccess(jo)) {
-                Log.sports("行走路线🚶🏻‍♂️路线[$pathName]#前进了${useStepCount}步")
                 val latestPath = fetchRoutePathData(pathId) ?: return RouteWalkOutcome.STOP
                 val latestStep = latestPath.optJSONObject("userPathStep") ?: return RouteWalkOutcome.STOP
                 if (latestStep.optString("pathId", "").trim() != pathId) {
                     Log.error(TAG, "walkGo刷新返回不同路线[pathId=$pathId, refreshed=${latestStep.optString("pathId", "")}]")
                     return RouteWalkOutcome.STOP
                 }
-                if (latestStep.optString("pathCompleteStatus", "") == "COMPLETED") {
-                    RouteWalkOutcome.COMPLETED
-                } else if (hasRouteWalkProgress(beforePathData, latestPath)) {
-                    RouteWalkOutcome.MOVED
+                if (hasRouteWalkProgress(beforePathData, latestPath) ||
+                    latestStep.optString("pathCompleteStatus") == "COMPLETED" &&
+                    beforePathData.optJSONObject("userPathStep")?.optString("pathCompleteStatus") != "COMPLETED"
+                ) {
+                    Log.sports("行走路线🚶🏻‍♂️路线[$pathName]#前进了${useStepCount}步")
+                    if (latestStep.optString("pathCompleteStatus") == "COMPLETED") {
+                        RouteWalkOutcome.COMPLETED
+                    } else {
+                        RouteWalkOutcome.MOVED
+                    }
                 } else {
-                    Log.sports("行走路线🚶🏻‍♂️前进动作已返回，但同对象刷新未确认进展[pathId=$pathId]，等待下轮查询")
+                    Log.error(TAG, "行走路线前进后未确认步数消耗或路线进展[pathId=$pathId] raw=$jo")
                     RouteWalkOutcome.STOP
                 }
             } else {
@@ -3980,12 +4039,6 @@ class AntSports : ModelTask() {
 
         val pathId = userPathStep.optString("pathId", pathObj.optString("pathId", ""))
         val pathName = userPathStep.optString("pathName", pathObj.optString("name", pathId))
-        val status = userPathStep.optString("pathCompleteStatus", "")
-        if (isRouteCompleted(status)) {
-            Log.sports("行走路线🚶🏻‍♂️路线[$pathName]已完成")
-            return RouteWalkOutcome.COMPLETED
-        }
-
         val minGoStepCount = pathObj.optInt("minGoStepCount", 1).coerceAtLeast(1)
         val remainStepCount = userPathStep.optInt("remainStepCount", 0)
         if (userPathStep.optBoolean("dayLimit", false) || remainStepCount < minGoStepCount) {
@@ -4153,7 +4206,9 @@ class AntSports : ModelTask() {
         val unique = candidates.distinctBy { it.first.pathId }
         val ordered = if (preferLeastCompleted) unique
             .sortedWith(compareBy<Pair<RouteCandidate, Int>> { it.second }.thenBy { it.first.pathId == currentPathId })
-            else unique.filter { it.first.pathId != currentPathId }
+            else unique.sortedBy { it.first.pathId == currentPathId }
+        var completedRoute: RouteDecision? = null
+        var completedCount = Int.MAX_VALUE
         for ((candidate, count) in ordered) {
             if (ApplicationHookConstants.isOffline()) return null
             val data = fetchRoutePathData(candidate.pathId) ?: continue
@@ -4163,6 +4218,18 @@ class AntSports : ModelTask() {
             val step = data.optJSONObject("userPathStep")
             if (userPathSnapshots[verified.pathId]?.pathOnlineStatus?.equals("ONLINE", ignoreCase = true) == false) continue
             if (step?.optBoolean("dayLimit", false) == true) continue
+            if (!preferLeastCompleted && isRouteCompleted(verified.status)) {
+                if (count < completedCount) {
+                    completedCount = count
+                    completedRoute = RouteDecision(
+                        verified.copy(name = verified.name.ifBlank { candidate.name }, themeId = verified.themeId ?: candidate.themeId,
+                            cityId = verified.cityId ?: candidate.cityId),
+                        "未完成路线已耗尽，复走低完成次数路线，当前${count}次",
+                    )
+                }
+                continue
+            }
+            if (!preferLeastCompleted && verified.pathId == currentPathId) continue
             if (!isRouteCandidateActionable(data, userPathSnapshots[verified.pathId]) &&
                 !(preferLeastCompleted && isRouteCompleted(verified.status))) continue
             return RouteDecision(
@@ -4171,7 +4238,7 @@ class AntSports : ModelTask() {
                 if (preferLeastCompleted) "优先低完成次数路线，当前${count}次" else "主题内可加入路线",
             )
         }
-        return null
+        return completedRoute
     }
 
     private fun selectConfiguredRoute(
@@ -4281,10 +4348,6 @@ class AntSports : ModelTask() {
             val item = recommendList.optJSONObject(index) ?: continue
             val pathId = item.optString("pathId", "").trim()
             if (pathId.isBlank() || pathId == currentPathId) {
-                continue
-            }
-            // 仅选未加入的新路线，避免重复加入已完成路线
-            if (item.optString("pathCompleteStatus", "") != "NOT_JOIN") {
                 continue
             }
             val pathData = fetchRoutePathData(pathId) ?: continue
@@ -5066,14 +5129,8 @@ class AntSports : ModelTask() {
         try {
             val jo = JSONObject(AntSportsRpcCall.joinPath(pathId))
             if (isSportsRpcSuccess(jo)) {
-                val path = fetchRoutePathData(pathId) ?: return false
-                val candidate = buildRouteCandidateFromPathData(path)
-                if (candidate?.pathId == pathId && isActiveRouteStatus(candidate.status)) {
-                    Log.sports("行走路线🚶🏻‍♂️路线[${candidate.name.ifBlank { pathId }}]已由刷新确认加入")
-                    return true
-                }
-                Log.sports("行走路线🚶🏻‍♂️加入动作已返回，但同对象刷新未确认[pathId=$pathId]")
-                return false
+                Log.sports("行走路线🚶🏻‍♂️加入路线请求成功[pathId=$pathId]，继续提交可用步数并确认进展")
+                return true
             } else {
                 val errorCode = extractSportsRpcErrorCode(jo)
                 val errorMsg = extractSportsRpcErrorMessage(jo)
@@ -5110,57 +5167,7 @@ class AntSports : ModelTask() {
     // 旧版捐步 & 慈善
     // ---------------------------------------------------------------------
 
-    /**
-     * @brief 查询慈善项目列表并执行捐赠
-     */
-    internal fun queryProjectList() {
-        try {
-            var jo = JSONObject(AntSportsRpcCall.queryProjectList(0))
-            if (ResChecker.checkRes(TAG, jo)) {
-                val donateAmount = (donateCharityCoinAmount.value ?: return).coerceAtLeast(1)
-                if (donateAmount <= 0) return
-                var charityCoinCount = jo.getInt("charityCoinCount")
-                if (charityCoinCount < donateAmount) return
 
-                val ja = jo.getJSONObject("projectPage").getJSONArray("data")
-                for (i in 0 until ja.length()) {
-                    if (charityCoinCount < donateAmount) break
-                    val basicModel = ja.getJSONObject(i).getJSONObject("basicModel")
-                    if ("DONATE_COMPLETED" == basicModel.getString("footballFieldStatus")) break
-                    if (!donate(donateAmount, basicModel.getString("projectId"), basicModel.getString("title"))) {
-                        return
-                    }
-                    Status.donateCharityCoin()
-                    charityCoinCount -= donateAmount
-                    if (donateCharityCoinType.value == DonateCharityCoinType.ONE) break
-                }
-            } else {
-                Log.sports(jo.getString("resultDesc"))
-            }
-        } catch (t: Throwable) {
-            Log.printStackTrace(TAG, "queryProjectList err:", t)
-        }
-    }
-
-    /**
-     * @brief 执行一次慈善捐赠
-     */
-    private fun donate(donateCharityCoin: Int, projectId: String, title: String): Boolean {
-        return try {
-            val s = AntSportsRpcCall.donate(donateCharityCoin, projectId)
-            val jo = JSONObject(s)
-            if (ResChecker.checkRes(TAG, jo)) {
-                Log.sports("捐赠活动❤️[$title][$donateCharityCoin 能量🎈]")
-                true
-            } else {
-                Log.error(TAG, "捐赠活动失败:${jo.optString("resultDesc", jo.toString())}")
-                false
-            }
-        } catch (t: Throwable) {
-            Log.printStackTrace(TAG, "donate err:", t)
-            false
-        }
-    }
 
     /**
      * @brief 查询行走步数，并根据条件自动捐步
@@ -5304,16 +5311,12 @@ class AntSports : ModelTask() {
             }
             val joinedQuery = queryJoinedWalkChallenge()
             if (!joinedQuery.success) {
+                TaskExecutionReport.current()?.recordException()
                 return
             }
             var joinedGame = joinedQuery.game
 
             if (joinedGame == null) {
-                if (Status.hasFlagToday(StatusFlags.FLAG_ANTSPORTS_WALK_CHALLENGE_SIGNUP_BLOCKED_TODAY)) {
-                    Log.sports("走路挑战赛线上赛[今日报名不可继续，跳过重复报名]")
-                    return
-                }
-
                 val game = findAvailableWalkChallengeGame()
                 if (game == null) {
                     Log.sports("走路挑战赛线上赛[未找到可报名比赛]")
@@ -5321,14 +5324,20 @@ class AntSports : ModelTask() {
                 }
 
                 val detailQuery = queryWalkChallengeDetail(game)
-                if (!detailQuery.success) return
+                if (!detailQuery.success) {
+                    blacklistClassifiedSportsTask(SPORTS_WALK_CHALLENGE_TITLE, "")
+                    TaskExecutionReport.current()?.recordException()
+                    return
+                }
                 val currentGame = detailQuery.game
                 if (currentGame != null && (currentGame.status == "JOIN" || currentGame.status == "COMPLETED")) {
                     submitWalkChallengeDailyProgress(currentGame)
                     return
                 }
                 if (game.status == "JOIN" || game.status == "COMPLETED") {
-                    Log.error(TAG, "走路挑战赛线上赛[列表已有参赛记录但详情未确认][${game.gameId}]，保留后续回查")
+                    blacklistClassifiedSportsTask(SPORTS_WALK_CHALLENGE_TITLE, "")
+                    TaskExecutionReport.current()?.recordException()
+                    Log.error(TAG, "走路挑战赛线上赛[列表已有参赛记录但详情未确认][${game.gameId}]，本次失败，当天停止提交")
                     return
                 }
 
@@ -5363,16 +5372,9 @@ class AntSports : ModelTask() {
                         Log.sports("走路挑战赛线上赛[已报名或不可重复][${game.name}][code=${errorCode.ifEmpty { "UNKNOWN" }}][msg=$errorMsg]"
                         )
                         joinedGame = queryWalkChallengeDetail(game).game
-                    } else if (
-                        errorCode == "3000" ||
-                        errorMsg.contains("系统出错") ||
-                        errorMsg.contains("系統出錯")
-                    ) {
-                        Status.setFlagToday(StatusFlags.FLAG_ANTSPORTS_WALK_CHALLENGE_SIGNUP_BLOCKED_TODAY)
-                        Log.error(TAG, "走路挑战赛线上赛[暂不可用][code=${errorCode.ifEmpty { "UNKNOWN" }}][msg=$errorMsg] raw=$res"
-                        )
-                        return
                     } else {
+                        blacklistClassifiedSportsTask(SPORTS_WALK_CHALLENGE_TITLE, errorCode)
+                        TaskExecutionReport.current()?.recordException()
                         Log.error(
                             TAG,
                             "走路挑战赛线上赛报名失败[${game.name}][code=${errorCode.ifEmpty { "UNKNOWN" }}][msg=$errorMsg] raw=$res"
@@ -5383,12 +5385,17 @@ class AntSports : ModelTask() {
             }
 
             if (joinedGame == null) {
-                Log.error(TAG, "走路挑战赛线上赛[报名状态未确认，保留后续查询和运动提交]")
+                blacklistClassifiedSportsTask(SPORTS_WALK_CHALLENGE_TITLE, "")
+                TaskExecutionReport.current()?.recordException()
+                Log.error(TAG, "走路挑战赛线上赛[报名状态确认失败，当天停止报名和运动提交]")
                 return
             }
 
             submitWalkChallengeDailyProgress(joinedGame)
         } catch (t: Throwable) {
+            if (t is CancellationException || t is InterruptedException) throw t
+            blacklistClassifiedSportsTask(SPORTS_WALK_CHALLENGE_TITLE, "")
+            TaskExecutionReport.current()?.recordException()
             Log.printStackTrace(TAG, "participate err:", t)
         }
     }
@@ -5479,14 +5486,20 @@ class AntSports : ModelTask() {
 
     private fun submitWalkChallengeDailyProgress(game: WalkChallengeGame) {
         if (Status.hasFlagToday(StatusFlags.FLAG_ANTSPORTS_WALK_CHALLENGE_PROGRESS_DONE)) {
-            Log.sports("走路挑战赛线上赛[今日已提交运动，跳过]")
+            Log.sports("走路挑战赛线上赛[今日运动进展已确认，跳过]")
             return
         }
 
         val detailQuery = queryWalkChallengeDetail(game)
-        if (!detailQuery.success) return
+        if (!detailQuery.success) {
+            blacklistClassifiedSportsTask(SPORTS_WALK_CHALLENGE_TITLE, "")
+            TaskExecutionReport.current()?.recordException()
+            return
+        }
         val latestGame = detailQuery.game ?: run {
-            Log.error(TAG, "走路挑战赛线上赛[详情未返回本人参赛记录][${game.gameId}]，保留后续回查")
+            blacklistClassifiedSportsTask(SPORTS_WALK_CHALLENGE_TITLE, "")
+            TaskExecutionReport.current()?.recordException()
+            Log.error(TAG, "走路挑战赛线上赛[详情未返回本人参赛记录][${game.gameId}]，本次失败，当天停止提交")
             return
         }
         if (isWalkChallengeProgressCompleted(latestGame)) {
@@ -5521,6 +5534,8 @@ class AntSports : ModelTask() {
         if (!isSportsRpcSuccess(toolPageRes)) {
             val errorCode = extractSportsRpcErrorCode(toolPageRes)
             val errorMsg = extractSportsRpcErrorMessage(toolPageRes)
+            blacklistClassifiedSportsTask(SPORTS_WALK_CHALLENGE_TITLE, errorCode)
+            TaskExecutionReport.current()?.recordException()
             Log.error(
                 TAG,
                 "走路挑战赛线上赛运动工具页查询失败[${latestGame.name}][code=${errorCode.ifEmpty { "UNKNOWN" }}][msg=$errorMsg] raw=$toolPageRes"
@@ -5528,15 +5543,27 @@ class AntSports : ModelTask() {
             return
         }
 
-        runCatching { AntSportsRpcCall.querySportsToolConfig() }
-        runCatching { AntSportsRpcCall.queryUserMovingRecord() }
-        runCatching { AntSportsRpcCall.queryAudioConfig() }
-        runCatching { AntSportsRpcCall.syncSportsDeviceAuthInfo() }
+        for (request in listOf(
+            AntSportsRpcCall::querySportsToolConfig,
+            AntSportsRpcCall::queryUserMovingRecord,
+            AntSportsRpcCall::queryAudioConfig,
+            AntSportsRpcCall::syncSportsDeviceAuthInfo,
+        )) {
+            val response = JSONObject(request())
+            if (!isSportsRpcSuccess(response)) {
+                blacklistClassifiedSportsTask(SPORTS_WALK_CHALLENGE_TITLE, extractSportsRpcErrorCode(response))
+                TaskExecutionReport.current()?.recordException()
+                Log.error(TAG, "走路挑战赛线上赛[${request.name}失败] raw=$response")
+                return
+            }
+        }
 
         val startRes = JSONObject(AntSportsRpcCall.startSports(latestGame.gameId, sportsType))
         if (!isSportsRpcSuccess(startRes)) {
             val errorCode = extractSportsRpcErrorCode(startRes)
             val errorMsg = extractSportsRpcErrorMessage(startRes)
+            blacklistClassifiedSportsTask(SPORTS_WALK_CHALLENGE_TITLE, errorCode)
+            TaskExecutionReport.current()?.recordException()
             Log.error(
                 TAG,
                 "走路挑战赛线上赛开始运动失败[${latestGame.name}][code=${errorCode.ifEmpty { "UNKNOWN" }}][msg=$errorMsg] raw=$startRes"
@@ -5545,6 +5572,8 @@ class AntSports : ModelTask() {
         }
         val recordId = unwrapSportsRpcPayload(startRes).optJSONObject("data")?.optString("recordId", "").orEmpty()
         if (recordId.isBlank()) {
+            blacklistClassifiedSportsTask(SPORTS_WALK_CHALLENGE_TITLE, "")
+            TaskExecutionReport.current()?.recordException()
             Log.error(TAG, "走路挑战赛线上赛开始运动成功但缺少 recordId raw=$startRes")
             return
         }
@@ -5554,6 +5583,8 @@ class AntSports : ModelTask() {
         if (!isSportsRpcSuccess(finishRes)) {
             val errorCode = extractSportsRpcErrorCode(finishRes)
             val errorMsg = extractSportsRpcErrorMessage(finishRes)
+            blacklistClassifiedSportsTask(SPORTS_WALK_CHALLENGE_TITLE, errorCode)
+            TaskExecutionReport.current()?.recordException()
             Log.error(
                 TAG,
                 "走路挑战赛线上赛结束运动失败[${latestGame.name}][code=${errorCode.ifEmpty { "UNKNOWN" }}][msg=$errorMsg] raw=$finishRes"
@@ -5561,7 +5592,13 @@ class AntSports : ModelTask() {
             return
         }
 
-        runCatching { AntSportsRpcCall.querySportsRecordDetail(latestGame.gameId, record.recordId) }
+        val recordDetail = JSONObject(AntSportsRpcCall.querySportsRecordDetail(latestGame.gameId, record.recordId))
+        if (!isSportsRpcSuccess(recordDetail)) {
+            blacklistClassifiedSportsTask(SPORTS_WALK_CHALLENGE_TITLE, extractSportsRpcErrorCode(recordDetail))
+            TaskExecutionReport.current()?.recordException()
+            Log.error(TAG, "走路挑战赛线上赛[运动记录详情查询失败][recordId=${record.recordId}] raw=$recordDetail")
+            return
+        }
         val particleRes = runCatching {
             JSONObject(
                 AntSportsRpcCall.finishSyncParticles(
@@ -5575,18 +5612,33 @@ class AntSports : ModelTask() {
                     index = (record.durationSeconds / 3).coerceAtLeast(1)
                 )
             )
-        }.getOrNull()
-        if (particleRes != null && !isSportsRpcSuccess(particleRes)) {
-            Log.sports("走路挑战赛线上赛粒子统计同步失败[code=${extractSportsRpcErrorCode(particleRes).ifEmpty { "UNKNOWN" }}]" +
+        }.getOrElse { t ->
+            if (t is CancellationException || t is InterruptedException) throw t
+            blacklistClassifiedSportsTask(SPORTS_WALK_CHALLENGE_TITLE, "")
+            TaskExecutionReport.current()?.recordException()
+            Log.printStackTrace(TAG, "走路挑战赛线上赛粒子统计同步异常，不再回查或重提", t)
+            return
+        }
+        if (!isSportsRpcSuccess(particleRes)) {
+            blacklistClassifiedSportsTask(SPORTS_WALK_CHALLENGE_TITLE, extractSportsRpcErrorCode(particleRes))
+            TaskExecutionReport.current()?.recordException()
+            Log.error(TAG, "走路挑战赛线上赛粒子统计同步失败[code=${extractSportsRpcErrorCode(particleRes).ifEmpty { "UNKNOWN" }}]" +
                     "[msg=${extractSportsRpcErrorMessage(particleRes)}] raw=$particleRes"
             )
+            return
         }
 
         val confirmed = confirmWalkChallengeProgressRecorded(latestGame, record)
+        // 未达到本次应确认的业务进度就是失败，不得写完成、继续回查或跨轮恢复。
+        if (!confirmed) {
+            blacklistClassifiedSportsTask(SPORTS_WALK_CHALLENGE_TITLE, "")
+            TaskExecutionReport.current()?.recordException()
+            Log.error(TAG, "走路挑战赛线上赛运动进展确认失败[${latestGame.name}][recordId=${record.recordId}]，当天停止提交")
+            return
+        }
         Status.setFlagToday(StatusFlags.FLAG_ANTSPORTS_WALK_CHALLENGE_PROGRESS_DONE)
-        val confirmSuffix = if (confirmed) "已确认" else "已提交待回查"
         Log.sports(
-            "走路挑战赛线上赛🚶🏻‍♂️运动提交[$confirmSuffix][${latestGame.name}]" +
+            "走路挑战赛线上赛🚶🏻‍♂️运动提交[已确认][${latestGame.name}]" +
                 "[${record.stepCount}步][${formatWalkChallengeNumber(record.distance)}m]"
         )
     }
@@ -5604,9 +5656,9 @@ class AntSports : ModelTask() {
         if (!isSportsRpcSuccess(jo)) {
             val errorCode = extractSportsRpcErrorCode(jo)
             val errorMsg = extractSportsRpcErrorMessage(jo)
-            Log.sports("走路挑战赛线上赛[运动数据查询失败][${game.name}][code=${errorCode.ifEmpty { "UNKNOWN" }}][msg=$errorMsg]"
+            throw IllegalStateException(
+                "走路挑战赛线上赛[运动数据查询失败][${game.name}][code=${errorCode.ifEmpty { "UNKNOWN" }}][msg=$errorMsg] raw=$jo"
             )
-            return false
         }
         val list = unwrapSportsRpcPayload(jo).optJSONArray("userGameDataList") ?: return false
         for (i in 0 until list.length()) {
@@ -6689,11 +6741,6 @@ class AntSports : ModelTask() {
     // 健康岛任务处理器（内部类）
     // ---------------------------------------------------------------------
 
-    private enum class NeverlandTaskPendingDecision {
-        PROCESS,
-        DEFER_CURRENT_CYCLE
-    }
-
     private data class RightsCenterDropdownRewardSnapshot(
         val encryptValue: String,
         val energyNum: Int?,
@@ -6730,12 +6777,6 @@ class AntSports : ModelTask() {
 
         private val TAG = "Neverland"
 
-        /** @brief 最大失败次数（优先使用 BaseModel 配置，默认 5 次） */
-        private val MAX_ERROR_COUNT: Int = run {
-            val v = BaseModel.setMaxErrorCount.value ?: 0
-            if (v > 0) v else 5
-        }
-
         // 任务大厅/签到/建造按最新抓包固定运动首页 source；泡泡可独立记忆可用辅助 source。
         private var activeNeverlandSource: String = NEVERLAND_SOURCE_SPORT_HOME
         private var activeNeverlandAuxSource: String = NEVERLAND_SOURCE_SPORT_HOME
@@ -6764,9 +6805,6 @@ class AntSports : ModelTask() {
         private fun neverlandRightsCenterDropdownReceivedFlag(encryptValue: String): String =
             StatusFlags.FLAG_NEVERLAND_RIGHTS_CENTER_DROPDOWN_RECEIVED_PREFIX + encryptValue
 
-        private fun neverlandTaskSubmittedFlag(taskId: String): String =
-            StatusFlags.FLAG_NEVERLAND_TASK_SUBMITTED_PREFIX + taskId
-
         private fun neverlandTaskDoneFlag(taskId: String): String =
             StatusFlags.FLAG_NEVERLAND_TASK_DONE_PREFIX + taskId
 
@@ -6794,21 +6832,6 @@ class AntSports : ModelTask() {
         private fun markNeverlandRightsCenterDropdownReceivedToday(encryptValue: String) {
             if (encryptValue.isNotBlank()) {
                 Status.setFlagToday(neverlandRightsCenterDropdownReceivedFlag(encryptValue))
-            }
-        }
-
-        private fun isNeverlandTaskSubmittedToday(taskId: String): Boolean =
-            taskId.isNotBlank() && Status.hasFlagToday(neverlandTaskSubmittedFlag(taskId))
-
-        private fun markNeverlandTaskSubmittedToday(taskId: String) {
-            if (taskId.isNotBlank()) {
-                Status.setFlagToday(neverlandTaskSubmittedFlag(taskId))
-            }
-        }
-
-        private fun clearNeverlandTaskSubmittedToday(taskId: String) {
-            if (taskId.isNotBlank()) {
-                Status.removeFlag(neverlandTaskSubmittedFlag(taskId))
             }
         }
 
@@ -6960,143 +6983,104 @@ class AntSports : ModelTask() {
         /**
          * @brief 循环处理健康岛任务大厅中的健康岛自有任务
          */
-        private fun loopHandleTaskCenter() {
-            if (Status.hasFlagToday(StatusFlags.FLAG_ANTSPORTS_TASK_CENTER_DONE)) {
-                Log.sports("健康岛任务大厅今日已处理，跳过")
-                return
-            }
-
-            var errorCount = 0
-            Log.sports("开始循环处理任务大厅（失败限制：$MAX_ERROR_COUNT 次）")
-
-            while (!Thread.currentThread().isInterrupted) {
-                try {
-                    if (errorCount >= MAX_ERROR_COUNT) {
-                        Log.error(TAG, "任务处理失败次数达到上限，停止当前轮并保留后续任务中心复核")
-                        break
-                    }
-
-                    val source = activeNeverlandSource
-                    val taskCenterResp = JSONObject(AntSportsRpcCall.NeverlandRpcCall.queryTaskCenter(source, LocationHelper.requireCityCode()))
-                    if (!ResChecker.checkRes(TAG, taskCenterResp) ||
-                        taskCenterResp.optJSONObject("data") == null
-                    ) {
-                        errorCount++
-                        continue
-                    }
-
-                    val taskList = extractNeverlandTaskCenterTasks(taskCenterResp.getJSONObject("data"), source)
-                    if (taskList == null) {
-                        Log.sports("健康岛任务中心响应缺少已知任务容器，保留后续复核")
-                        break
-                    }
-                    if (taskList.isEmpty()) {
-                        Log.sports("任务中心为空，无任务可处理")
-                        Status.setFlagToday(StatusFlags.FLAG_ANTSPORTS_TASK_CENTER_DONE)
-                        break
-                    }
-
-                    val pendingTasks = mutableListOf<JSONObject>()
-                    val deferredTaskConfirmations = mutableListOf<String>()
-                    val deferredManualSignupTasks = mutableListOf<String>()
-                    val unresolvedTaskStates = mutableListOf<String>()
-                    for (task in taskList) {
-
-                        val title = task.optString("title", task.optString("taskName", "未知任务"))
-                        val type = task.optString("taskType", "")
-                        val status = task.optString("taskStatus", "")
-                        val taskId = neverlandTaskIdAliases(task).firstOrNull().orEmpty()
-
-                        if ("NOT_SIGNUP" == status) {
-                            deferredManualSignupTasks.add("$title[taskId=$taskId]")
-                            Log.sports("健康岛任务需要真实报名，保留待服务端状态刷新，不加入自动跳过列表")
-                            continue
-                        }
-
-                        if (taskId.isBlank()) {
-                            unresolvedTaskStates.add("任务缺少稳定taskId[type=$type,status=$status]")
-                            Log.error(TAG, "健康岛任务缺少稳定 taskId，保留后续服务端查询 raw=$task")
-                            continue
-                        }
-                        val taskKey = taskId
-                        if (isNeverlandTaskDoneToday(taskKey)) {
-                            continue
-                        }
+        fun loopHandleTaskCenter() {
+            if (ApplicationHookConstants.isOffline() || neverlandTask.value != true) return
+            cancelPersistentChildTask("healthIslandCenter")
+            TaskFlowEngine(object : TaskFlowAdapter {
+                override val moduleName = SPORTS_TASK_BLACKLIST_MODULE
+                override val flowName = "健康岛任务大厅"
+                override val continueCurrentRoundOnRetryableFailure = true
+                override fun query() = JSONObject(AntSportsRpcCall.NeverlandRpcCall.queryTaskCenter(
+                    activeNeverlandSource, LocationHelper.requireCityCode()))
+                override fun isQuerySuccess(response: JSONObject) = isSportsRpcSuccess(response)
+                override fun isQueryComplete(response: JSONObject) = response.optJSONObject("data")?.let {
+                    extractNeverlandTaskCenterTasks(it, activeNeverlandSource) != null
+                } == true
+                override fun extractItems(response: JSONObject): List<TaskFlowItem> {
+                    val tasks = response.optJSONObject("data")?.let {
+                        extractNeverlandTaskCenterTasks(it, activeNeverlandSource)
+                    } ?: return emptyList()
+                    return tasks.map { task ->
+                        val id = neverlandTaskIdAliases(task).firstOrNull().orEmpty()
+                        val status = task.optString("taskStatus")
                         if (isNeverlandTaskTerminalStatus(status)) {
-                            markNeverlandTaskDoneToday(taskKey)
-                            clearNeverlandTaskPendingConfirmation(taskKey)
-                            continue
+                            markNeverlandTaskDoneToday(id)
                         }
-                        if (taskId.isNotBlank() && TaskBlacklist.isTaskInBlacklist(SPORTS_TASK_BLACKLIST_MODULE, taskId)) {
-                            continue
-                        }
-
-                        when (inspectPendingNeverlandTaskConfirmation(task)) {
-                            NeverlandTaskPendingDecision.DEFER_CURRENT_CYCLE -> {
-                                deferredTaskConfirmations.add("$title[taskId=$taskId] 当前状态=$status")
-                                continue
-                            }
-                            NeverlandTaskPendingDecision.PROCESS -> Unit
-                        }
-
-                        if ((type == "PROMOKERNEL_TASK" || type == "LIGHT_TASK") &&
-                            "FINISHED" != status
-                        ) {
-                            pendingTasks.add(task)
-                        } else if (status in setOf("INIT", "SIGNUP_COMPLETE", "TO_RECEIVE")) {
-                            unresolvedTaskStates.add("$title[taskId=$taskId,type=$type,status=$status]")
-                        }
+                        TaskFlowItem(id, task.optString("title", task.optString("taskName", id)), status,
+                            type = task.optString("taskType"), sceneCode = "MED_TASK_HALL", raw = task,
+                            blacklistKeys = listOf(id), progress = status)
                     }
-
-                    if (pendingTasks.isEmpty()) {
-                        if (deferredManualSignupTasks.isNotEmpty()) {
-                            Log.sports("健康岛任务中心存在需真实报名任务：${deferredManualSignupTasks.joinToString("；")}，等待后续服务端刷新")
-                            break
-                        }
-                        if (unresolvedTaskStates.isNotEmpty()) {
-                            Log.sports("健康岛任务中心存在未支持的待处理状态：${unresolvedTaskStates.joinToString("；")}，保留后续复核")
-                            break
-                        }
-                        if (deferredTaskConfirmations.isNotEmpty()) {
-                            Log.sports(
-                                "健康岛任务中心存在待刷新确认任务：" +
-                                    deferredTaskConfirmations.joinToString("；") +
-                                    "，补1次确认刷新后仍未变化，等待下个全局周期"
-                            )
-                            break
-                        }
-                        Log.sports("没有可处理或领取的任务，退出循环")
-                        Status.setFlagToday(StatusFlags.FLAG_ANTSPORTS_TASK_CENTER_DONE)
-                        break
-                    }
-
-                    Log.sports("本次发现 ${pendingTasks.size} 个可处理任务（含待领取）")
-
-                    var currentBatchError = 0
-                    for (task in pendingTasks) {
-                        val ok = handleSingleTask(task)
-                        if (!ok) currentBatchError++
-                    }
-
-                    errorCount += currentBatchError
-                    if (deferredTaskConfirmations.isNotEmpty()) {
-                        Log.sports(
-                            "健康岛任务中心存在待刷新确认任务：" +
-                                deferredTaskConfirmations.joinToString("；") +
-                                "，保留这些任务的待确认状态，继续刷新其他可做任务"
-                        )
-                    }
-                    Log.sports("当前批次执行完毕，准备下一次刷新检查")
-                } catch (t: Throwable) {
-                    if (t is CancellationException || t is InterruptedException) throw t
-                    errorCount++
-                    Log.printStackTrace(TAG, "循环异常", t)
                 }
-            }
+                override fun mapPhase(item: TaskFlowItem) = when {
+                    item.id.isBlank() -> TaskFlowPhase.UNKNOWN
+                    isNeverlandTaskDoneToday(item.id) || isNeverlandTaskTerminalStatus(item.status) -> TaskFlowPhase.TERMINAL
+                    item.status == "TO_RECEIVE" -> TaskFlowPhase.REWARD_READY
+                    item.status == "NOT_SIGNUP" -> TaskFlowPhase.BUSINESS_ACTION
+                    item.type in setOf("PROMOKERNEL_TASK", "LIGHT_TASK") &&
+                        item.status in setOf("INIT", "SIGNUP_COMPLETE") -> TaskFlowPhase.READY_TO_COMPLETE
+                    else -> TaskFlowPhase.UNKNOWN
+                }
+                override fun complete(item: TaskFlowItem): TaskFlowActionResult {
+                    val task = checkNotNull(item.raw).put("scene", "MED_TASK_HALL")
+                    if (task.optString("source").isBlank()) task.put("source", activeNeverlandSource)
+                    val rpc: String
+                    val response: JSONObject
+                    if (item.type == "LIGHT_TASK") {
+                        val bizId = task.optString("bizId").ifBlank {
+                            task.optJSONObject("logExtMap")?.optString("bizId").orEmpty()
+                        }
+                        if (bizId.isBlank()) return TaskFlowActionResult.failure(TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW,
+                            rpc = "finish", message = "LIGHT_TASK缺少bizId", raw = task.toString())
+                        rpc = "finish"
+                        response = JSONObject(AntSportsRpcCall.NeverlandRpcCall.finish(bizId))
+                    } else {
+                        rpc = "taskSend"
+                        response = JSONObject(AntSportsRpcCall.NeverlandRpcCall.taskSend(task))
+                    }
+                    val accepted = isSportsRpcSuccess(response) ||
+                        (item.type == "LIGHT_TASK" && response.optString("errCode") == "0") ||
+                        classifySportsTaskFailure(response) == TaskRpcFailureType.TERMINAL_DONE
+                    if (!accepted) return TaskFlowActionResult.failure(classifySportsTaskFailure(response),
+                        code = extractSportsRpcErrorCode(response), message = extractSportsRpcErrorMessage(response),
+                        rpc = rpc, raw = response.toString(), detail = "taskId=${item.id}",
+                        continueCurrentRoundOnFailure = true)
+                    return TaskFlowActionResult.defer(DeferredReason.STATE_CONFIRMATION,
+                        message = "本轮回查任务状态", rpc = rpc, raw = response.toString()).copy(submissionStarted = true)
+                }
+                override fun receive(item: TaskFlowItem): TaskFlowActionResult {
+                    val task = checkNotNull(item.raw).put("scene", "MED_TASK_HALL")
+                    if (task.optString("source").isBlank()) task.put("source", activeNeverlandSource)
+                    val response = JSONObject(AntSportsRpcCall.NeverlandRpcCall.taskReceive(task))
+                    if (!isSportsRpcSuccess(response) && classifySportsTaskFailure(response) != TaskRpcFailureType.TERMINAL_DONE)
+                        return TaskFlowActionResult.failure(classifySportsTaskFailure(response),
+                            code = extractSportsRpcErrorCode(response), message = extractSportsRpcErrorMessage(response),
+                            rpc = "taskReceive", raw = response.toString(), detail = "taskId=${item.id}",
+                            continueCurrentRoundOnFailure = true)
+                    return TaskFlowActionResult.defer(DeferredReason.STATE_CONFIRMATION,
+                        message = "本轮回查领奖状态", rpc = "taskReceive", raw = response.toString()).copy(submissionStarted = true)
+                }
+                override fun isPendingActionResolved(item: TaskFlowItem, action: TaskFlowAction,
+                    response: JSONObject, items: List<TaskFlowItem>): Boolean {
+                    if (!isQuerySuccess(response) || !isQueryComplete(response)) return false
+                    if (isNeverlandTaskDoneToday(item.id)) return true
+                    val current = items.firstOrNull { candidate ->
+                        candidate.raw?.let { isSameNeverlandTask(it, checkNotNull(item.raw)) } == true
+                    }
+                    if (action == TaskFlowAction.COMPLETE && current?.status == "TO_RECEIVE") return true
+                    val confirmed = current?.let { isNeverlandTaskTerminalStatus(it.status) } == true ||
+                        (current == null && (action == TaskFlowAction.RECEIVE || item.type == "LIGHT_TASK"))
+                    if (confirmed) {
+                        markNeverlandTaskDoneToday(item.id)
+                    }
+                    return confirmed
+                }
+                override fun logInfo(message: String) = Log.sports(message)
+                override fun logError(message: String) = Log.error(TAG, message)
+            }).run()
         }
 
         /**
-         * 从服务端已知任务容器提取任务。容器缺失与空容器语义不同：前者只能等待后续刷新。
+         * 从服务端已知任务容器提取任务；容器缺失属于查询失败，不视为空列表。
          */
         private fun extractNeverlandTaskCenterTasks(data: JSONObject, source: String): List<JSONObject>? {
             var hasTaskContainer = false
@@ -7170,122 +7154,119 @@ class AntSports : ModelTask() {
             }
         }
 
-        private fun inspectPendingNeverlandTaskConfirmation(task: JSONObject): NeverlandTaskPendingDecision {
-            val taskId = neverlandTaskIdAliases(task).firstOrNull().orEmpty()
-            if (taskId.isBlank()) {
-                return NeverlandTaskPendingDecision.PROCESS
-            }
-            return if (isNeverlandTaskSubmittedToday(taskId)) {
-                NeverlandTaskPendingDecision.DEFER_CURRENT_CYCLE
-            } else {
-                NeverlandTaskPendingDecision.PROCESS
-            }
-        }
-
-        private fun shouldSkipPendingNeverlandTaskConfirmation(task: JSONObject): Boolean =
-            inspectPendingNeverlandTaskConfirmation(task) == NeverlandTaskPendingDecision.DEFER_CURRENT_CYCLE
-
         private fun handleSingleTask(
             task: JSONObject,
-            queryTask: (JSONObject) -> NeverlandTaskCenterQuery = ::queryNeverlandTaskCenterTaskSnapshot,
+            queryTask: (JSONObject) -> NeverlandTaskCenterQuery,
         ): Boolean {
-            return try {
-                val title = task.optString("title", "未知任务")
-                val type = task.optString("taskType", "")
-                val status = task.optString("taskStatus", "")
-                val taskKey = neverlandTaskIdAliases(task).firstOrNull().orEmpty()
-
-                if (taskKey.isBlank()) {
-                    Log.error(TAG, "健康岛任务缺少稳定 taskId，保留后续服务端查询 raw=$task")
-                    return false
-                }
-
-                Log.sports("任务：[$title] 状态：$status 类型：$type")
-
-                if (isNeverlandTaskDoneToday(taskKey)) {
-                    Log.sports("健康岛任务[$title]今日已完成，跳过重复动作[taskId=$taskKey]")
-                    return true
-                }
-
-                if ("TO_RECEIVE" == status) {
-                    try {
-                        task.put("scene", "MED_TASK_HALL")
-                        if (!task.has("source")) {
-                            task.put("source", activeNeverlandSource)
-                        }
-
-                        val res = JSONObject(AntSportsRpcCall.NeverlandRpcCall.taskReceive(task))
-                        val actionAcknowledged = isSportsRpcSuccess(res) ||
-                            classifySportsTaskFailure(res) == TaskRpcFailureType.TERMINAL_DONE
-                        if (actionAcknowledged) {
-                            val data = unwrapSportsRpcPayload(res).optJSONObject("data")
-                            var rewardDetail = ""
-                            val items = data?.optJSONArray("userItems")
-                            if (items != null) {
-                                val sb = StringBuilder()
-                                for (i in 0 until items.length()) {
-                                    val item = items.optJSONObject(i)
-                                    if (item == null) {
-                                        Log.error(TAG, "健康岛奖励展示条目格式错误[index=$i] raw=${items.opt(i)}")
-                                        continue
-                                    }
-                                    val name = item.optString("name", "未知奖励")
-                                    sb.append("[").append(name)
-                                    item.opt("modifyCount")?.toString()?.toIntOrNull()?.let { amount ->
-                                        sb.append(" +").append(amount)
-                                    }
-                                    item.opt("count")?.toString()?.toIntOrNull()?.let { total ->
-                                        sb.append(" (余:").append(total).append(")")
-                                    }
-                                    sb.append("] ")
-                                }
-                                rewardDetail = sb.toString()
-                            }
-                            if (!confirmNeverlandTaskTerminalAfterAction(task, "领取奖励", queryTask)) {
-                                markNeverlandTaskPendingConfirmation(taskKey)
-                                Log.sports("健康岛任务奖励动作已返回但未确认终态：$title[taskId=$taskKey]，等待后续任务中心刷新")
-                                return true
-                            }
-                            Log.sports("完成[$title]✔$rewardDetail")
-                            return true
-                        }
-
-                        val errorCode = extractSportsRpcErrorCode(res)
-                        val errorMsg = extractSportsRpcErrorMessage(res)
-                        Log.error(TAG, "❌ 奖励领取失败 [$errorCode]: $errorMsg")
-                        return false
-                    } catch (e: Exception) {
-                        if (e is CancellationException || e is InterruptedException) throw e
-                        Log.error(TAG, "领取流程异常: ${e.message}")
-                        return false
-                    }
-                }
-
-                if ("SIGNUP_COMPLETE" == status || "INIT" == status) {
-                    return when (type) {
-                        "PROMOKERNEL_TASK" -> handlePromoKernelTask(task, title, queryTask)
-                        "LIGHT_TASK" -> handleLightTask(task, title, queryTask)
-                        else -> {
-                            Log.error(TAG, "未处理的任务类型：$type")
-                            false
-                        }
-                    }
-                }
-
-                if (isNeverlandTaskTerminalStatus(status)) {
-                    markNeverlandTaskDoneToday(taskKey)
-                    clearNeverlandTaskPendingConfirmation(taskKey)
-                    Log.sports("健康岛任务已处于终态[$title][taskId=$taskKey][status=$status]")
-                    return true
-                }
-
-                Log.sports("任务状态为 $status，跳过执行")
-                true
-            } catch (e: Exception) {
-                if (e is CancellationException || e is InterruptedException) throw e
-                Log.printStackTrace(TAG, "handleSingleTask 异常", e)
-                false
+            val taskKey = neverlandTaskIdAliases(task).firstOrNull().orEmpty()
+            val receive = task.optString("taskStatus") == "TO_RECEIVE"
+            val failureKey = JSONArray(listOf("健康岛任务大厅", "MED_TASK_HALL", task.optString("taskType"),
+                taskKey, task.optString("recordId"), receive, if (receive) task.optString("assetId") else "")).toString()
+            if (taskKey.isNotBlank() && failureKey in TaskBlacklist.getBlacklist(SPORTS_TASK_BLACKLIST_MODULE)) {
+                Log.sports("健康岛任务当日已失败，跳过同一动作[taskId=$taskKey]")
+                return true
             }
+            val completed = run {
+                try {
+                    val title = task.optString("title", "未知任务")
+                    val type = task.optString("taskType", "")
+                    val status = task.optString("taskStatus", "")
+
+                    if (taskKey.isBlank()) {
+                        Log.error(TAG, "健康岛任务缺少稳定 taskId raw=$task")
+                        return@run false
+                    }
+
+                    Log.sports("任务：[$title] 状态：$status 类型：$type")
+
+                    if (isNeverlandTaskDoneToday(taskKey)) {
+                        Log.sports("健康岛任务[$title]今日已完成，跳过重复动作[taskId=$taskKey]")
+                        return@run true
+                    }
+
+                    if ("TO_RECEIVE" == status) {
+                        try {
+                            task.put("scene", "MED_TASK_HALL")
+                            if (!task.has("source")) {
+                                task.put("source", activeNeverlandSource)
+                            }
+
+                            val res = JSONObject(AntSportsRpcCall.NeverlandRpcCall.taskReceive(task))
+                            val actionAcknowledged = isSportsRpcSuccess(res) ||
+                                classifySportsTaskFailure(res) == TaskRpcFailureType.TERMINAL_DONE
+                            if (actionAcknowledged) {
+                                val data = unwrapSportsRpcPayload(res).optJSONObject("data")
+                                var rewardDetail = ""
+                                val items = data?.optJSONArray("userItems")
+                                if (items != null) {
+                                    val sb = StringBuilder()
+                                    for (i in 0 until items.length()) {
+                                        val item = items.optJSONObject(i)
+                                        if (item == null) {
+                                            Log.error(TAG, "健康岛奖励展示条目格式错误[index=$i] raw=${items.opt(i)}")
+                                            continue
+                                        }
+                                        val name = item.optString("name", "未知奖励")
+                                        sb.append("[").append(name)
+                                        item.opt("modifyCount")?.toString()?.toIntOrNull()?.let { amount ->
+                                            sb.append(" +").append(amount)
+                                        }
+                                        item.opt("count")?.toString()?.toIntOrNull()?.let { total ->
+                                            sb.append(" (余:").append(total).append(")")
+                                        }
+                                        sb.append("] ")
+                                    }
+                                    rewardDetail = sb.toString()
+                                }
+                                if (!confirmNeverlandTaskTerminalAfterAction(task, "领取奖励", queryTask)) {
+                                    Log.error(TAG, "健康岛任务奖励领取未确认成功：$title[taskId=$taskKey]")
+                                    return@run false
+                                }
+                                Log.sports("完成[$title]✔$rewardDetail")
+                                return@run true
+                            }
+
+                            val errorCode = extractSportsRpcErrorCode(res)
+                            val errorMsg = extractSportsRpcErrorMessage(res)
+                            Log.error(TAG, "❌ 奖励领取失败 [$errorCode]: $errorMsg")
+                            return@run false
+                        } catch (e: Exception) {
+                            if (e is CancellationException || e is InterruptedException) throw e
+                            Log.error(TAG, "领取流程异常: ${e.message}")
+                            return@run false
+                        }
+                    }
+
+                    if ("SIGNUP_COMPLETE" == status || "INIT" == status) {
+                        return@run when (type) {
+                            "PROMOKERNEL_TASK" -> handlePromoKernelTask(task, title, queryTask)
+                            "LIGHT_TASK" -> handleLightTask(task, title, queryTask)
+                            else -> {
+                                Log.error(TAG, "未处理的任务类型：$type")
+                                false
+                            }
+                        }
+                    }
+
+                    if (isNeverlandTaskTerminalStatus(status)) {
+                        markNeverlandTaskDoneToday(taskKey)
+                        Log.sports("健康岛任务已处于终态[$title][taskId=$taskKey][status=$status]")
+                        return@run true
+                    }
+
+                    Log.sports("任务状态为 $status，跳过执行")
+                    true
+                } catch (e: Exception) {
+                    if (e is CancellationException || e is InterruptedException) throw e
+                    Log.printStackTrace(TAG, "handleSingleTask 异常", e)
+                    false
+                }
+            }
+            if (!completed && taskKey.isNotBlank()) {
+                TaskExecutionReport.current()?.ensureCurrent()
+                TaskBlacklist.addToBlacklist(SPORTS_TASK_BLACKLIST_MODULE, failureKey, task.optString("title", taskKey))
+            }
+            return completed
         }
 
         // ---------------------------------------------------------------
@@ -7304,47 +7285,38 @@ class AntSports : ModelTask() {
                 }
                 val taskId = neverlandTaskIdAliases(task).firstOrNull().orEmpty()
                 if (taskId.isBlank()) {
-                    Log.error(TAG, "健康岛活动任务缺少稳定 taskId，保留后续服务端查询 raw=$task")
+                    Log.error(TAG, "健康岛活动任务缺少稳定 taskId raw=$task")
                     return false
                 }
                 val taskKey = taskId
                 val res = JSONObject(AntSportsRpcCall.NeverlandRpcCall.taskSend(task))
-                val errorCode = res.optString("errorCode").ifBlank { res.optString("code") }
-                if (errorCode == "TASK_TRIGGER_ERROR") {
-                    markNeverlandTaskPendingConfirmation(taskKey)
-                    val errorMsg = res.optString("errorMsg").ifBlank { res.optString("desc", "任务推进失败") }
-                    Log.error(TAG, "活动任务推进失败：$title[taskId=$taskId] code=$errorCode msg=$errorMsg raw=$res；保留后续状态回查")
-                    return true
-                }
                 if (!ResChecker.checkRes(TAG, res)) {
                     Log.error(TAG, "taskSend 失败: $task 响应：$res")
                     return false
                 }
 
-                markNeverlandTaskPendingConfirmation(taskKey)
                 val refreshed = queryTask(task)
                 if (!refreshed.queried) {
-                    Log.sports("活动任务已发送但原入口刷新失败：$title[taskId=$taskId]，等待后续查询")
-                    return true
+                    Log.error(TAG, "活动任务完成确认查询失败：$title[taskId=$taskId]")
+                    return false
                 }
                 val rewardBubble = refreshed.rewardBubble
                 if (rewardBubble != null) {
                     val recordId = rewardBubble.optString("medEnergyBallInfoRecordId").trim()
                     val rewardStatus = rewardBubble.optString("bubbleTaskStatus")
                     if (recordId.isBlank()) {
-                        Log.sports("活动任务已转为奖励泡泡但缺少领取记录：$title[taskId=$taskId]，等待后续查询")
-                        return true
+                        Log.error(TAG, "活动任务奖励泡泡缺少领取记录：$title[taskId=$taskId]")
+                        return false
                     }
                     if (isNeverlandBubbleTerminal(rewardStatus)) {
                         markNeverlandBubbleRewardReceivedToday(recordId)
                         markNeverlandTaskDoneToday(taskKey)
-                        clearNeverlandTaskPendingConfirmation(taskKey)
                         Log.sports("活动任务奖励已处于终态：$title[taskId=$taskId][recordId=$recordId]")
                         return true
                     }
                     if (!isNeverlandBubbleReceivable(rewardStatus)) {
-                        Log.sports("活动任务奖励泡泡尚不可领取：$title[taskId=$taskId][status=$rewardStatus]，等待后续查询")
-                        return true
+                        Log.error(TAG, "活动任务未完成：$title[taskId=$taskId][status=$rewardStatus]")
+                        return false
                     }
                     val source = task.getString("source")
                     val pick = JSONObject(
@@ -7358,49 +7330,40 @@ class AntSports : ModelTask() {
                         Log.error(TAG, "活动任务奖励泡泡领取失败：$title[taskId=$taskId][recordId=$recordId] raw=$pick")
                         return false
                     }
-                    val refreshedBubbles = queryNeverlandBubbleTasks(source)
-                    if (refreshedBubbles == null ||
-                        !isNeverlandBubbleRewardConfirmed(recordId, refreshedBubbles)
-                    ) {
-                        Log.sports("活动任务奖励领取动作已返回但记录未确认消费：$title[taskId=$taskId][recordId=$recordId]，等待后续查询")
-                        return true
+                    val receipt = queryTask(task)
+                    val remaining = receipt.rewardBubble
+                    if (!receipt.queried || (remaining != null &&
+                        remaining.optString("medEnergyBallInfoRecordId") == recordId &&
+                        !isNeverlandBubbleTerminal(remaining.optString("bubbleTaskStatus")))) {
+                        Log.error(TAG, "活动任务奖励领取未确认成功：$title[taskId=$taskId][recordId=$recordId]")
+                        return false
                     }
                     markNeverlandBubbleRewardReceivedToday(recordId)
                     markNeverlandTaskDoneToday(taskKey)
-                    clearNeverlandTaskPendingConfirmation(taskKey)
                     val data = unwrapSportsRpcPayload(pick).optJSONObject("data")
                     Log.sports("活动任务奖励领取已确认：$title[taskId=$taskId][recordId=$recordId] 能量+${data?.optString("changeAmount", "0") ?: "0"}")
                     return true
                 }
                 val refreshedTask = refreshed.task
                 if (refreshedTask == null) {
-                    Log.sports("活动任务已发送但状态未确认：$title[taskId=$taskId] 未查到最新任务状态，本轮停止重复推进并等待后续刷新")
-                    return true
+                    Log.error(TAG, "活动任务完成后未查到对应任务或奖励：$title[taskId=$taskId]")
+                    return false
                 }
                 val refreshedStatus = refreshedTask.optString("taskStatus", "")
                 return when {
                     isNeverlandTaskRewardReadyStatus(refreshedStatus) -> {
-                        clearNeverlandTaskPendingConfirmation(taskKey)
                         handleSingleTask(refreshedTask, queryTask)
                     }
 
                     isNeverlandTaskTerminalStatus(refreshedStatus) -> {
                         markNeverlandTaskDoneToday(taskKey)
-                        clearNeverlandTaskPendingConfirmation(taskKey)
                         Log.sports("活动任务状态已刷新：$title[taskId=$taskId] -> $refreshedStatus")
                         true
                     }
 
-                    refreshedStatus == "SIGNUP_COMPLETE" || refreshedStatus == "INIT" -> {
-                        markNeverlandTaskPendingConfirmation(taskKey)
-                        Log.sports("活动任务仅收到发送确认：$title[taskId=$taskId] 当前状态仍为$refreshedStatus，本轮停止重复推进并等待后续刷新")
-                        true
-                    }
-
                     else -> {
-                        markNeverlandTaskPendingConfirmation(taskKey)
-                        Log.sports("活动任务状态待确认：$title[taskId=$taskId] 刷新后状态=$refreshedStatus，本轮停止重复推进并等待后续刷新")
-                        true
+                        Log.error(TAG, "活动任务完成失败：$title[taskId=$taskId][status=$refreshedStatus]")
+                        false
                     }
                 }
             } catch (e: Exception) {
@@ -7408,14 +7371,6 @@ class AntSports : ModelTask() {
                 Log.printStackTrace(TAG, "handlePromoKernelTask 处理 PROMOKERNEL_TASK 异常（$title）", e)
                 false
             }
-        }
-
-        private fun markNeverlandTaskPendingConfirmation(taskKey: String) {
-            markNeverlandTaskSubmittedToday(taskKey)
-        }
-
-        private fun clearNeverlandTaskPendingConfirmation(taskKey: String) {
-            clearNeverlandTaskSubmittedToday(taskKey)
         }
 
         private fun neverlandTaskIdAliases(task: JSONObject): Set<String> =
@@ -7434,24 +7389,6 @@ class AntSports : ModelTask() {
                 task.optString("taskAction"),
                 task.optString("source"),
             ).filter { it.isNotBlank() }.joinToString("::")
-        }
-
-        private fun queryNeverlandTaskCenterTaskSnapshot(targetTask: JSONObject): NeverlandTaskCenterQuery {
-            val title = targetTask.optString("title", targetTask.optString("taskName", "未知任务"))
-            val source = targetTask.optString("source").ifBlank { activeNeverlandSource }
-            val response = JSONObject(AntSportsRpcCall.NeverlandRpcCall.queryTaskCenter(source, LocationHelper.requireCityCode()))
-            if (!ResChecker.checkRes(TAG, response) || response.optJSONObject("data") == null) {
-                Log.error(TAG, "活动任务状态复查失败：$title 响应：$response")
-                return NeverlandTaskCenterQuery(queried = false, task = null)
-            }
-            val taskList = response.optJSONObject("data")?.let { extractNeverlandTaskCenterTasks(it, source) }
-                ?: return NeverlandTaskCenterQuery(queried = false, task = null)
-            for (candidate in taskList) {
-                if (isSameNeverlandTask(candidate, targetTask)) {
-                    return NeverlandTaskCenterQuery(queried = true, task = candidate)
-                }
-            }
-            return NeverlandTaskCenterQuery(queried = true, task = null)
         }
 
         private fun isSameNeverlandTask(candidate: JSONObject, targetTask: JSONObject): Boolean {
@@ -7484,14 +7421,12 @@ class AntSports : ModelTask() {
                 isNeverlandTaskTerminalStatus(refreshedTask.optString("taskStatus", ""))
             ) {
                 markNeverlandTaskDoneToday(taskId)
-                clearNeverlandTaskPendingConfirmation(taskId)
                 return true
             }
             if (refreshedTask == null) {
                 markNeverlandTaskDoneToday(taskId)
-                clearNeverlandTaskPendingConfirmation(taskId)
                 Log.sports(
-                    "健康岛任务${action}动作已返回，任务中心查询成功但同任务已移除，按服务端消费终态处理" +
+                    "健康岛任务${action}请求已返回，任务列表中已无该任务" +
                         "[taskId=$taskId]",
                 )
                 return true
@@ -7521,115 +7456,61 @@ class AntSports : ModelTask() {
         /**
          * @brief 处理健康岛浏览任务（LIGHT_FEEDS_TASK）
          */
-        private fun handleHealthIslandTask() {
-            try {
-                if (Status.hasFlagToday(StatusFlags.FLAG_NEVERLAND_LIGHT_FEEDS_DONE)) {
-                    Log.sports("健康岛浏览任务今日已处理，跳过")
-                    return
+        fun handleHealthIslandTask() {
+            if (ApplicationHookConstants.isOffline() || neverlandTask.value != true) return
+            cancelPersistentChildTask("healthIsland")
+            TaskFlowEngine(object : TaskFlowAdapter {
+                override val moduleName = SPORTS_TASK_BLACKLIST_MODULE
+                override val flowName = "健康岛浏览任务"
+                override val continueCurrentRoundOnRetryableFailure = true
+                override fun query(): JSONObject {
+                    val tasks = queryHealthIslandFeedTaskInfos() ?: return JSONObject().put("success", false)
+                    return JSONObject().put("success", true).put("taskInfos", JSONArray(tasks))
                 }
-
-                Log.sports("开始检查健康岛浏览任务")
-                var hasTask = true
-                val attemptedEncryptValues = mutableSetOf<String>()
-                while (hasTask) {
-                    val taskInfos = queryHealthIslandFeedTaskInfos() ?: run {
-                        Log.error(TAG, "健康岛浏览任务查询失败，保留后续统一查询")
-                        return
-                    }
-                    if (taskInfos.isEmpty()) {
-                        Log.sports("健康岛当前无独立浏览任务容器，继续后续统一查询")
-                        hasTask = false
-                        continue
-                    }
-
-                    val pendingTaskInfos = mutableListOf<JSONObject>()
-                    val roundEncryptValues = mutableSetOf<String>()
-                    var repeatedTaskCount = 0
-                    var invalidTaskCount = 0
-
-                    for (taskInfo in taskInfos) {
-                        val taskTitle = taskInfo.optString("title", taskInfo.optString("taskName", "未知任务"))
-                        val encryptValue = taskInfo.optString("encryptValue")
-                        val viewSec = extractNeverlandViewSeconds(taskInfo)
-                        val energyNum = taskInfo.optInt("energyNum", 0)
-
-                        if (encryptValue.isEmpty()) {
-                            invalidTaskCount++
-                            Log.error(
-                                TAG,
-                                "健康岛任务[$taskTitle] encryptValue 为空，跳过 [viewSec=$viewSec][energyNum=$energyNum]"
-                            )
-                            continue
-                        }
-                        if (isNeverlandBubbleEncryptReceivedToday(encryptValue) ||
-                            encryptValue in attemptedEncryptValues ||
-                            !roundEncryptValues.add(encryptValue)
-                        ) {
-                            repeatedTaskCount++
-                            continue
-                        }
-                        pendingTaskInfos.add(taskInfo)
-                    }
-
-                    if (pendingTaskInfos.isEmpty()) {
-                        if (repeatedTaskCount > 0) {
-                            Log.sports("健康岛浏览任务本轮仅返回已处理任务，停止循环以避免重复完成[count=$repeatedTaskCount]"
-                            )
-                        }
-                        if (invalidTaskCount > 0) {
-                            Log.sports("健康岛浏览任务存在缺少 encryptValue 的项目，保留后续查询机会")
-                        }
-                        hasTask = false
-                        continue
-                    }
-
-                    for (taskInfo in pendingTaskInfos) {
-                        val taskTitle = taskInfo.optString("title", taskInfo.optString("taskName", "未知任务"))
-                        val encryptValue = taskInfo.optString("encryptValue")
-                        val energyNum = taskInfo.optInt("energyNum", 0)
-                        val viewSec = extractNeverlandViewSeconds(taskInfo)
-                        val lightTaskId = taskInfo.optString("lightTaskId")
-                            .takeIf { it.isNotBlank() }
-
-                        Log.sports("健康岛浏览任务[$taskTitle]：能量+$energyNum，直接提交领取RPC(viewSec=${viewSec}s)"
-                        )
-
-                        val receiveResp = JSONObject(
-                            AntSportsRpcCall.NeverlandRpcCall.energyReceive(
-                                encryptValue,
-                                energyNum,
-                                "LIGHT_FEEDS_TASK",
-                                lightTaskId,
-                                activeNeverlandSource
-                            )
-                        )
-                        val actionAcknowledged = isSportsRpcSuccess(receiveResp) ||
-                            classifySportsTaskFailure(receiveResp) == TaskRpcFailureType.TERMINAL_DONE
-                        if (actionAcknowledged &&
-                            isHealthIslandFeedTaskRewardConfirmed(encryptValue)
-                        ) {
-                            markNeverlandBubbleEncryptReceivedToday(encryptValue)
-                            Log.sports("✅ 健康岛浏览任务[$taskTitle]完成，获得能量+$energyNum")
-                        } else if (actionAcknowledged) {
-                            attemptedEncryptValues.add(encryptValue)
-                            Log.sports(
-                                "健康岛浏览任务动作已返回，但同 encryptValue 未由刷新确认" +
-                                    "[encryptValue=$encryptValue]，等待下轮查询",
-                            )
-                        } else {
-                            attemptedEncryptValues.add(encryptValue)
-                            Log.error(
-                                TAG,
-                                "健康岛任务领取失败[$taskTitle][viewSec=$viewSec][energyNum=$energyNum][encryptValue=$encryptValue]: $receiveResp"
-                            )
-                        }
-
-                    }
+                override fun isQuerySuccess(response: JSONObject) = response.optBoolean("success")
+                override fun extractItems(response: JSONObject): List<TaskFlowItem> {
+                    val tasks = response.getJSONArray("taskInfos")
+                    return (0 until tasks.length()).map { index ->
+                        val task = tasks.getJSONObject(index)
+                        val id = task.optString("encryptValue")
+                        TaskFlowItem(id, task.optString("title", task.optString("taskName", "浏览任务")),
+                            if (isHealthIslandFeedTaskTerminal(task)) "RECEIVED" else "READY",
+                            type = "LIGHT_FEEDS_TASK", sceneCode = "health-island", raw = task,
+                            blacklistKeys = listOf(id, task.optString("lightTaskId")).filter { it.isNotBlank() })
+                    }.distinctBy { it.id }
                 }
-            } catch (t: Throwable) {
-                if (t is CancellationException || t is InterruptedException) throw t
-                Log.printStackTrace(TAG, "handleHealthIslandTask err", t)
-            }
+                override fun mapPhase(item: TaskFlowItem) = when {
+                    item.id.isBlank() -> TaskFlowPhase.UNKNOWN
+                    item.status == "RECEIVED" || isNeverlandBubbleEncryptReceivedToday(item.id) -> TaskFlowPhase.TERMINAL
+                    else -> TaskFlowPhase.REWARD_READY
+                }
+                override fun receive(item: TaskFlowItem): TaskFlowActionResult {
+                    val task = checkNotNull(item.raw)
+                    val response = JSONObject(AntSportsRpcCall.NeverlandRpcCall.energyReceive(
+                        item.id, task.optInt("energyNum"), "LIGHT_FEEDS_TASK",
+                        task.optString("lightTaskId").takeIf { it.isNotBlank() }, activeNeverlandSource))
+                    if (!isSportsRpcSuccess(response) &&
+                        classifySportsTaskFailure(response) != TaskRpcFailureType.TERMINAL_DONE) {
+                        return TaskFlowActionResult.failure(classifySportsTaskFailure(response),
+                            code = extractSportsRpcErrorCode(response), message = extractSportsRpcErrorMessage(response),
+                            rpc = "energyReceive", raw = response.toString(), detail = "encryptValue=${item.id}",
+                            continueCurrentRoundOnFailure = true)
+                    }
+                    return TaskFlowActionResult.defer(DeferredReason.STATE_CONFIRMATION,
+                        message = "等待本批次浏览领奖回查", rpc = "energyReceive", raw = response.toString())
+                        .copy(submissionStarted = true)
+                }
+                override fun isPendingActionResolved(item: TaskFlowItem, action: TaskFlowAction,
+                    response: JSONObject, items: List<TaskFlowItem>): Boolean {
+                    if (action != TaskFlowAction.RECEIVE || !isQuerySuccess(response)) return false
+                    val matching = items.filter { it.id == item.id }
+                    val confirmed = matching.isEmpty() || matching.all { it.status == "RECEIVED" }
+                    if (confirmed) markNeverlandBubbleEncryptReceivedToday(item.id)
+                    return confirmed
+                }
+                override fun logInfo(message: String) = Log.sports(message)
+                override fun logError(message: String) = Log.error(TAG, message)
+            }).run()
         }
 
         private fun queryHealthIslandFeedTaskInfos(): List<JSONObject>? {
@@ -7643,28 +7524,17 @@ class AntSports : ModelTask() {
                 Log.error(TAG, "健康岛浏览任务查询失败 raw=$response")
                 return null
             }
-            val data = response.optJSONObject("data") ?: run {
-                Log.sports("健康岛浏览任务查询未返回独立任务容器，继续后续统一查询")
-                return emptyList()
+            val taskInfos = response.optJSONObject("data")?.let { data ->
+                if (data.length() == 0) JSONArray() else data.optJSONArray("taskInfos")
+            } ?: run {
+                Log.error(TAG, "健康岛浏览任务查询缺少taskInfos raw=$response")
+                return null
             }
-            if (!data.has("taskInfos") || data.isNull("taskInfos")) {
-                Log.sports("健康岛浏览任务查询当前无 taskInfos，继续后续统一查询")
-                return emptyList()
-            }
-            val taskInfos = data.optJSONArray("taskInfos") ?: return emptyList()
             val tasks = mutableListOf<JSONObject>()
             for (index in 0 until taskInfos.length()) {
                 taskInfos.optJSONObject(index)?.let(tasks::add)
             }
             return tasks
-        }
-
-        private fun isHealthIslandFeedTaskRewardConfirmed(encryptValue: String): Boolean {
-            val refreshedTasks = queryHealthIslandFeedTaskInfos() ?: return false
-            val matchingTasks = refreshedTasks.filter {
-                it.optString("encryptValue", "").trim() == encryptValue
-            }
-            return matchingTasks.isEmpty() || matchingTasks.all(::isHealthIslandFeedTaskTerminal)
         }
 
         private fun isHealthIslandFeedTaskTerminal(task: JSONObject): Boolean =
@@ -7821,9 +7691,8 @@ class AntSports : ModelTask() {
                     return false
                 }
                 if (!confirmNeverlandTaskTerminalAfterAction(task, "完成 LIGHT_TASK", queryTask)) {
-                    markNeverlandTaskPendingConfirmation(taskId)
-                    Log.sports("LIGHT_TASK 动作已返回但同任务未确认终态：$title[taskId=$taskId]，等待后续任务中心刷新")
-                    return true
+                    Log.error(TAG, "LIGHT_TASK 完成后未确认业务终态：$title[taskId=$taskId]")
+                    return false
                 }
                 val rewardAmount = res.optJSONObject("extendInfo")
                     ?.optJSONObject("rewardInfo")
@@ -7942,22 +7811,32 @@ class AntSports : ModelTask() {
             }).run()
         }
 
-        private fun receiveStrategyBubble(source: String): Boolean {
+        private fun receiveStrategyBubble(
+            source: String,
+            initialTasks: List<JSONObject>,
+            onRefresh: (List<JSONObject>) -> Unit,
+        ): Boolean {
+            var firstQuery = true
             return TaskFlowEngine(object : TaskFlowAdapter {
                 override val moduleName = SPORTS_TASK_BLACKLIST_MODULE
                 override val flowName = "健康岛策略气泡"
-                override fun query(): JSONObject = JSONObject(AntSportsRpcCall.NeverlandRpcCall.queryBubbleTask(source))
+                override fun query(): JSONObject {
+                    val tasks = if (firstQuery) {
+                        firstQuery = false
+                        initialTasks
+                    } else queryNeverlandBubbleTasks(source) ?: return JSONObject().put("success", false)
+                    onRefresh(tasks)
+                    return JSONObject().put("success", true)
+                        .put("data", JSONObject().put("bubbleTaskVOS", JSONArray(tasks)))
+                }
                 override fun isQuerySuccess(response: JSONObject): Boolean = isSportsRpcSuccess(response)
                 override fun isQueryComplete(response: JSONObject): Boolean = response.optJSONObject("data")?.optJSONArray("bubbleTaskVOS") != null
                 override fun extractItems(response: JSONObject): List<TaskFlowItem> {
                     val bubbles = response.optJSONObject("data")?.optJSONArray("bubbleTaskVOS") ?: return emptyList()
                     val matched = (0 until bubbles.length()).mapNotNull { bubbles.optJSONObject(it) }
                         .filter { it.optString("taskId") == "STRATEGY_BALL" }
-                    if (isNeverlandTaskSubmittedToday("STRATEGY_BALL") && matched.isNotEmpty() &&
-                        matched.all { isNeverlandBubbleTerminal(it.optString("bubbleTaskStatus")) }
-                    ) {
+                    if (matched.isNotEmpty() && matched.all { isNeverlandBubbleTerminal(it.optString("bubbleTaskStatus")) }) {
                         markNeverlandTaskDoneToday("STRATEGY_BALL")
-                        clearNeverlandTaskPendingConfirmation("STRATEGY_BALL")
                     }
                     if (isNeverlandTaskDoneToday("STRATEGY_BALL")) {
                         return listOf(TaskFlowItem("STRATEGY_BALL", "策略气泡", "RECEIVED"))
@@ -7978,9 +7857,8 @@ class AntSports : ModelTask() {
                         classifySportsTaskFailure(response), code = extractSportsRpcErrorCode(response),
                         message = extractSportsRpcErrorMessage(response), raw = response.toString(),
                     )
-                    markNeverlandTaskSubmittedToday(item.id)
-                    Log.sports("健康岛[${item.title}]领取已受理，回查气泡状态")
-                    return TaskFlowActionResult.defer(DeferredReason.STATE_CONFIRMATION, "回查策略气泡", refreshAfterAction = true)
+                    Log.sports("健康岛[${item.title}]领取成功，刷新气泡状态")
+                    return TaskFlowActionResult.success(progressChanged = false, refreshAfterAction = true)
                 }
                 override fun logInfo(message: String) = Log.sports(message)
                 override fun logError(message: String) = Log.error(TAG, message)
@@ -7988,238 +7866,245 @@ class AntSports : ModelTask() {
         }
 
         fun neverlandPickAllBubble(vararg sources: String?): Boolean {
+            var activeActionIds: List<String> = emptyList()
             try {
                 val querySources = if (sources.isEmpty()) candidateNeverlandSources() else sources.toList()
                 var queriedAny = false
                 var foundActionable = false
-                var rewardsConfirmed = true
 
                 for (source in querySources) {
                     if (ApplicationHookConstants.isOffline()) return false
                     Log.sports("健康岛 · 检查可领取泡泡[source=$source]")
-                    var bubbleTasks = queryNeverlandBubbleTasks(source)
-                    if (bubbleTasks == null) {
-                        rewardsConfirmed = false
-                        continue
-                    }
+                    val initialTasks = queryNeverlandBubbleTasks(source)
+                    if (initialTasks == null) return false
+                    var bubbleTasks: List<JSONObject> = initialTasks
                     queriedAny = true
                     if (bubbleTasks.isEmpty()) {
                         continue
                     }
 
-                    if (source != null && bubbleTasks.any {
-                            it.optString("taskId") == "STRATEGY_BALL" && it.optString("bubbleTaskStatus") == "INIT"
-                        }
-                    ) {
-                        foundActionable = true
-                        if (!receiveStrategyBubble(source)) rewardsConfirmed = false
-                        val refreshed = queryNeverlandBubbleTasks(source)
-                        if (refreshed != null) bubbleTasks = refreshed else rewardsConfirmed = false
-                    }
-
-                    val ids = mutableListOf<String>()
-                    val encryptTasks = mutableListOf<JSONObject>()
-                    val centerTaskItems = mutableListOf<JSONObject>()
-
-                    for (item in bubbleTasks) {
-                        val bubbleTaskStatus = item.optString("bubbleTaskStatus")
-                        val encryptValue = item.optString("encryptValue")
-                        val energyNum = item.optInt("energyNum", 0)
-                        val viewSec = extractNeverlandViewSeconds(item)
-                        val title = item.optString("title", item.optString("taskId", "未知泡泡任务"))
-                        val centerTask = item.optJSONObject("taskCenterTaskVO")
-
-                        if (item.optString("taskId") == "STRATEGY_BALL" && bubbleTaskStatus == "INIT") {
-                            if (!isNeverlandTaskDoneToday("STRATEGY_BALL")) rewardsConfirmed = false
-                            continue
-                        }
-                        if (centerTask != null) {
-                            // 无来源的问答入口只收取已有奖励，任务动作仍由其所属来源处理。
-                            if (source == null) continue
-                            val normalizedCenterTask = normalizeNeverlandCenterTask(
-                                centerTask,
-                                source,
-                                item.optString("taskId", ""),
-                                title
-                            )
-                            val taskKey = neverlandTaskIdAliases(normalizedCenterTask).firstOrNull().orEmpty()
-                            val taskStatus = normalizedCenterTask.optString("taskStatus", "")
-                            if (taskKey.isBlank()) {
-                                Log.error(TAG, "健康岛泡泡任务中心任务缺少稳定 taskId，保留后续服务端查询 raw=$normalizedCenterTask")
-                            } else if (isNeverlandTaskTerminalStatus(taskStatus)) {
-                                markNeverlandTaskDoneToday(taskKey)
-                                clearNeverlandTaskPendingConfirmation(taskKey)
-                            } else if (taskKey.isNotBlank() &&
-                                !isNeverlandTaskDoneToday(taskKey) &&
-                                !shouldSkipPendingNeverlandTaskConfirmation(normalizedCenterTask)
-                            ) {
-                                centerTaskItems.add(normalizedCenterTask)
-                                Log.sports("找到健康岛泡泡任务中心任务：$title(viewSec=${viewSec}s)")
+                    while (!ApplicationHookConstants.isOffline()) {
+                        var roundConfirmed = true
+                        var nextTasks: List<JSONObject>? = null
+                        if (source != null && bubbleTasks.any {
+                                it.optString("taskId") == "STRATEGY_BALL" && it.optString("bubbleTaskStatus") == "INIT"
                             }
-                            continue
-                        }
-
-                        if ("INIT" == bubbleTaskStatus && encryptValue.isNotEmpty()) {
-                            if (source == null) continue
-                            if (isNeverlandBubbleEncryptReceivedToday(encryptValue)) {
-                                Log.sports("浏览任务今日已领取，跳过重复提交：$title")
-                                continue
-                            }
-                            encryptTasks.add(item)
-                            Log.sports("找到可浏览任务：$title，能量+$energyNum，直接提交领取RPC(viewSec=${viewSec}s)")
-                        } else if (!item.optBoolean("initState") &&
-                            item.optString("medEnergyBallInfoRecordId").isNotEmpty()
                         ) {
-                            val recordId = item.getString("medEnergyBallInfoRecordId")
-                            if (isNeverlandBubbleRewardReceivedToday(recordId) ||
-                                isNeverlandBubbleTerminal(bubbleTaskStatus)
-                            ) {
-                                markNeverlandBubbleRewardReceivedToday(recordId)
-                                val taskId = item.optString("taskId").trim()
-                                if (isNeverlandTaskSubmittedToday(taskId)) {
-                                    markNeverlandTaskDoneToday(taskId)
-                                    clearNeverlandTaskPendingConfirmation(taskId)
-                                }
-                                if (!isNeverlandBubbleTerminal(bubbleTaskStatus)) rewardsConfirmed = false
-                                Log.sports("泡泡奖励已确认领取，跳过重复领取[recordId=$recordId]")
-                                continue
+                            foundActionable = true
+                            if (receiveStrategyBubble(source, bubbleTasks) { nextTasks = it }) {
+                                nextTasks?.let { bubbleTasks = it }
+                            } else {
+                                roundConfirmed = false
                             }
-                            if (!isNeverlandBubbleReceivable(bubbleTaskStatus)) {
-                                rewardsConfirmed = false
-                                Log.sports(
-                                    "健康岛泡泡状态不可领取，跳过[$title]" +
-                                        "[status=${bubbleTaskStatus.ifBlank { "UNKNOWN" }}][recordId=$recordId]"
-                                )
-                                continue
-                            }
-                            ids.add(recordId)
-                        } else if (isNeverlandBubbleReceivable(bubbleTaskStatus)) {
-                            rewardsConfirmed = false
-                            Log.error(TAG, "待领取泡泡缺少可用记录ID[source=$source] raw=$item")
                         }
-                    }
 
-                    if (ids.isEmpty() && encryptTasks.isEmpty() && centerTaskItems.isEmpty()) {
-                        continue
-                    }
-                    foundActionable = true
+                        val ids = mutableListOf<String>()
+                        val encryptTasks = mutableListOf<JSONObject>()
+                        val centerTaskItems = mutableListOf<JSONObject>()
 
-                    if (ids.isNotEmpty()) {
-                        if (ApplicationHookConstants.isOffline()) return false
-                        Log.sports("健康岛 · 正在领取 ${ids.size} 个泡泡[source=$source]…")
-                        val pick = JSONObject(
-                            AntSportsRpcCall.NeverlandRpcCall.pickBubbleTaskEnergy(
-                                ids,
-                                source,
-                                pickAllEnergyBall = true
-                            )
-                        )
+                        for (item in bubbleTasks) {
+                            val bubbleTaskStatus = item.optString("bubbleTaskStatus")
+                            val encryptValue = item.optString("encryptValue")
+                            val energyNum = item.optInt("energyNum", 0)
+                            val viewSec = extractNeverlandViewSeconds(item)
+                            val title = item.optString("title", item.optString("taskId", "未知泡泡任务"))
+                            val centerTask = item.optJSONObject("taskCenterTaskVO")
 
-                        val actionAcknowledged = isSportsRpcSuccess(pick) ||
-                            classifySportsTaskFailure(pick) == TaskRpcFailureType.TERMINAL_DONE
-                        if (actionAcknowledged) {
-                            val data = unwrapSportsRpcPayload(pick).optJSONObject("data")
-                            val changeAmount = data?.optString("changeAmount", "0") ?: "0"
-                            val balance = data?.optString("balance", "0") ?: "0"
-                            if (changeAmount == "0") {
-                                Log.sports("健康岛 · 本次未获得任何能量")
-                            } else {
-                                Log.sports("捡泡泡成功 🎈 +$changeAmount 余额：$balance")
+                            if (item.optString("taskId") == "STRATEGY_BALL" && bubbleTaskStatus == "INIT") {
+                                if (!isNeverlandTaskDoneToday("STRATEGY_BALL")) roundConfirmed = false
+                                continue
                             }
-                            val refreshedTasks = queryNeverlandBubbleTasks(source)
-                            if (refreshedTasks == null) {
-                                rewardsConfirmed = false
-                                Log.error(TAG, "健康岛泡泡领取后回查失败[source=$source]，保留后续确认")
-                            } else {
-                                val confirmedIds = ids.filter {
-                                    isNeverlandBubbleRewardConfirmed(it, refreshedTasks)
+                            if (centerTask != null) {
+                                // 无来源的问答入口只收取已有奖励，任务动作仍由其所属来源处理。
+                                if (source == null) continue
+                                val normalizedCenterTask = normalizeNeverlandCenterTask(
+                                    centerTask,
+                                    source,
+                                    item.optString("taskId", ""),
+                                    title
+                                )
+                                val taskKey = neverlandTaskIdAliases(normalizedCenterTask).firstOrNull().orEmpty()
+                                val taskStatus = normalizedCenterTask.optString("taskStatus", "")
+                                if (taskKey.isBlank()) {
+                                    roundConfirmed = false
+                                    Log.error(TAG, "健康岛泡泡任务中心任务缺少稳定 taskId raw=$normalizedCenterTask")
+                                } else if (isNeverlandTaskTerminalStatus(taskStatus)) {
+                                    markNeverlandTaskDoneToday(taskKey)
+                                } else if (taskKey.isNotBlank() &&
+                                    !isNeverlandTaskDoneToday(taskKey)
+                                ) {
+                                    centerTaskItems.add(normalizedCenterTask)
+                                    Log.sports("找到健康岛泡泡任务中心任务：$title(viewSec=${viewSec}s)")
                                 }
-                                confirmedIds.forEach(::markNeverlandBubbleRewardReceivedToday)
-                                for (bubble in bubbleTasks) {
-                                    if (bubble.optString("medEnergyBallInfoRecordId") !in confirmedIds) continue
-                                    val taskId = bubble.optString("taskId").trim()
-                                    if (isNeverlandTaskSubmittedToday(taskId)) {
-                                        markNeverlandTaskDoneToday(taskId)
-                                        clearNeverlandTaskPendingConfirmation(taskId)
+                                continue
+                            }
+
+                            if ("INIT" == bubbleTaskStatus && encryptValue.isNotEmpty()) {
+                                if (source == null) continue
+                                if (isNeverlandBubbleEncryptReceivedToday(encryptValue)) {
+                                    Log.sports("浏览任务今日已领取，跳过重复提交：$title")
+                                    continue
+                                }
+                                if (TaskBlacklist.isTaskInBlacklist(SPORTS_TASK_BLACKLIST_MODULE, encryptValue)) continue
+                                encryptTasks.add(item)
+                                Log.sports("找到可浏览任务：$title，能量+$energyNum，直接提交领取RPC(viewSec=${viewSec}s)")
+                            } else if (!item.optBoolean("initState") &&
+                                item.optString("medEnergyBallInfoRecordId").isNotEmpty()
+                            ) {
+                                val recordId = item.getString("medEnergyBallInfoRecordId")
+                                if (isNeverlandBubbleRewardReceivedToday(recordId) ||
+                                    isNeverlandBubbleTerminal(bubbleTaskStatus)
+                                ) {
+                                    markNeverlandBubbleRewardReceivedToday(recordId)
+                                    if (!isNeverlandBubbleTerminal(bubbleTaskStatus)) roundConfirmed = false
+                                    Log.sports("泡泡奖励已确认领取，跳过重复领取[recordId=$recordId]")
+                                    continue
+                                }
+                                if (!isNeverlandBubbleReceivable(bubbleTaskStatus)) {
+                                    roundConfirmed = false
+                                    Log.sports(
+                                        "健康岛泡泡状态不可领取，跳过[$title]" +
+                                            "[status=${bubbleTaskStatus.ifBlank { "UNKNOWN" }}][recordId=$recordId]"
+                                    )
+                                    continue
+                                }
+                                if (recordId in TaskBlacklist.getBlacklist(SPORTS_TASK_BLACKLIST_MODULE)) continue
+                                ids.add(recordId)
+                            } else if (isNeverlandBubbleReceivable(bubbleTaskStatus)) {
+                                roundConfirmed = false
+                                Log.error(TAG, "待领取泡泡缺少可用记录ID[source=$source] raw=$item")
+                            }
+                        }
+
+                        if (ids.isEmpty() && encryptTasks.isEmpty() && centerTaskItems.isEmpty()) {
+                            if (!roundConfirmed) return false
+                            break
+                        }
+                        foundActionable = true
+
+                        if (ids.isNotEmpty()) {
+                            if (ApplicationHookConstants.isOffline()) return false
+                            Log.sports("健康岛 · 正在领取 ${ids.size} 个泡泡[source=$source]…")
+                            activeActionIds = ids.toList()
+                            val pick = JSONObject(
+                                AntSportsRpcCall.NeverlandRpcCall.pickBubbleTaskEnergy(
+                                    ids,
+                                    source,
+                                    pickAllEnergyBall = true
+                                )
+                            )
+
+                            val actionAcknowledged = isSportsRpcSuccess(pick) ||
+                                classifySportsTaskFailure(pick) == TaskRpcFailureType.TERMINAL_DONE
+                            if (actionAcknowledged) {
+                                val data = unwrapSportsRpcPayload(pick).optJSONObject("data")
+                                val changeAmount = data?.optString("changeAmount", "0") ?: "0"
+                                val balance = data?.optString("balance", "0") ?: "0"
+                                if (changeAmount == "0") {
+                                    Log.sports("健康岛 · 本次未获得任何能量")
+                                } else {
+                                    Log.sports("捡泡泡成功 🎈 +$changeAmount 余额：$balance")
+                                }
+                                val refreshedTasks = queryNeverlandBubbleTasks(source)
+                                if (refreshedTasks == null) {
+                                    roundConfirmed = false
+                                    ids.forEach { blacklistClassifiedSportsTask(it, "") }
+                                    Log.error(TAG, "健康岛泡泡领取确认失败[source=$source]，当日停止同一领取动作")
+                                } else {
+                                    nextTasks = refreshedTasks
+                                    val confirmedIds = ids.filter {
+                                        isNeverlandBubbleRewardConfirmed(it, refreshedTasks)
+                                    }
+                                    confirmedIds.forEach(::markNeverlandBubbleRewardReceivedToday)
+                                    val pendingIds = ids - confirmedIds.toSet()
+                                    if (pendingIds.isNotEmpty()) {
+                                        roundConfirmed = false
+                                        pendingIds.forEach { blacklistClassifiedSportsTask(it, "") }
+                                        Log.error(TAG,
+                                            "健康岛泡泡领取失败，部分记录未确认消费" +
+                                                "[source=$source,count=${pendingIds.size}]",
+                                        )
                                     }
                                 }
-                                if (refreshedTasks.any { isNeverlandBubbleReceivable(it.optString("bubbleTaskStatus")) }) {
-                                    rewardsConfirmed = false
-                                }
-                                val pendingIds = ids - confirmedIds.toSet()
-                                if (pendingIds.isNotEmpty()) {
-                                    rewardsConfirmed = false
-                                    Log.sports(
-                                        "健康岛泡泡领取动作已返回，但部分 recordId 未由刷新确认" +
-                                            "[source=$source,count=${pendingIds.size}]，等待下轮查询",
-                                    )
-                                }
-                            }
-                        } else {
-                            rewardsConfirmed = false
-                            Log.error(TAG, "pickBubbleTaskEnergy source=$source raw=$pick")
-                        }
-                    }
-
-                    for (task in centerTaskItems) {
-                        if (source == null) continue
-                        if (ApplicationHookConstants.isOffline()) return false
-                        handleSingleTask(task) { target ->
-                            val refreshed = queryNeverlandBubbleTasks(source)
-                                ?: return@handleSingleTask NeverlandTaskCenterQuery(queried = false, task = null)
-                            val matching = refreshed.asSequence().mapNotNull { bubble ->
-                                bubble.optJSONObject("taskCenterTaskVO")?.let { center ->
-                                    normalizeNeverlandCenterTask(
-                                        center, source, bubble.optString("taskId"), bubble.optString("title"),
-                                    )
-                                }
-                            }.firstOrNull { isSameNeverlandTask(it, target) }
-                            val targetIds = neverlandTaskIdAliases(target)
-                            val rewardBubble = refreshed.firstOrNull { bubble ->
-                                bubble.optJSONObject("taskCenterTaskVO") == null &&
-                                    bubble.optString("taskId").trim() in targetIds
-                            }
-                            NeverlandTaskCenterQuery(queried = true, task = matching, rewardBubble = rewardBubble)
-                        }
-                    }
-
-                    for (item in encryptTasks) {
-                        if (source == null) continue
-                        if (ApplicationHookConstants.isOffline()) return false
-                        val encryptValue = item.optString("encryptValue")
-                        val energyNum = item.optInt("energyNum", 0)
-                        val title = item.optString("title", encryptValue)
-                        val viewSec = extractNeverlandViewSeconds(item)
-
-                        Log.sports("开始浏览任务[$title]，任务 encryptValue: $encryptValue")
-                        val receiveResp = JSONObject(
-                            AntSportsRpcCall.NeverlandRpcCall.energyReceive(
-                                encryptValue,
-                                energyNum,
-                                "LIGHT_FEEDS_TASK",
-                                "adBubble",
-                                source
-                            )
-                        )
-
-                        val actionAcknowledged = isSportsRpcSuccess(receiveResp) ||
-                            classifySportsTaskFailure(receiveResp) == TaskRpcFailureType.TERMINAL_DONE
-                        if (actionAcknowledged) {
-                            val refreshedTasks = queryNeverlandBubbleTasks(source)
-                            if (refreshedTasks != null &&
-                                isNeverlandBubbleEncryptRewardConfirmed(encryptValue, refreshedTasks)
-                            ) {
-                                markNeverlandBubbleEncryptReceivedToday(encryptValue)
-                                Log.sports("✅ 浏览任务[$title]完成，获得能量+$energyNum")
                             } else {
-                                Log.sports(
-                                    "健康岛浏览泡泡动作已返回，但同 encryptValue 未由刷新确认" +
-                                        "[source=$source,encryptValue=$encryptValue]，等待下轮查询",
-                                )
+                                roundConfirmed = false
+                                ids.forEach { blacklistClassifiedSportsTask(it, extractSportsRpcErrorCode(pick)) }
+                                Log.error(TAG, "pickBubbleTaskEnergy source=$source raw=$pick")
                             }
-                        } else {
-                            Log.error(TAG, "浏览任务领取失败[source=$source]: $receiveResp")
+                            activeActionIds = emptyList()
                         }
+
+                        for (task in centerTaskItems) {
+                            if (source == null) continue
+                            if (ApplicationHookConstants.isOffline()) return false
+                            val completed = handleSingleTask(task) { target ->
+                                val refreshed = queryNeverlandBubbleTasks(source)
+                                    ?: return@handleSingleTask NeverlandTaskCenterQuery(queried = false, task = null)
+                                nextTasks = refreshed
+                                val matching = refreshed.asSequence().mapNotNull { bubble ->
+                                    bubble.optJSONObject("taskCenterTaskVO")?.let { center ->
+                                        normalizeNeverlandCenterTask(
+                                            center, source, bubble.optString("taskId"), bubble.optString("title"),
+                                        )
+                                    }
+                                }.firstOrNull { isSameNeverlandTask(it, target) }
+                                val targetIds = neverlandTaskIdAliases(target)
+                                val rewardBubble = refreshed.firstOrNull { bubble ->
+                                    bubble.optJSONObject("taskCenterTaskVO") == null &&
+                                        bubble.optString("taskId").trim() in targetIds
+                                }
+                                NeverlandTaskCenterQuery(queried = true, task = matching, rewardBubble = rewardBubble)
+                            }
+                            if (!completed) roundConfirmed = false
+                        }
+
+                        for (item in encryptTasks) {
+                            if (source == null) continue
+                            if (ApplicationHookConstants.isOffline()) return false
+                            val encryptValue = item.optString("encryptValue")
+                            val energyNum = item.optInt("energyNum", 0)
+                            val title = item.optString("title", encryptValue)
+                            val viewSec = extractNeverlandViewSeconds(item)
+
+                            Log.sports("开始浏览任务[$title]，任务 encryptValue: $encryptValue")
+                            activeActionIds = listOf(encryptValue)
+                            val receiveResp = JSONObject(
+                                AntSportsRpcCall.NeverlandRpcCall.energyReceive(
+                                    encryptValue,
+                                    energyNum,
+                                    "LIGHT_FEEDS_TASK",
+                                    "adBubble",
+                                    source
+                                )
+                            )
+
+                            val actionAcknowledged = isSportsRpcSuccess(receiveResp) ||
+                                classifySportsTaskFailure(receiveResp) == TaskRpcFailureType.TERMINAL_DONE
+                            if (actionAcknowledged) {
+                                val refreshedTasks = queryNeverlandBubbleTasks(source)
+                                if (refreshedTasks != null &&
+                                    isNeverlandBubbleEncryptRewardConfirmed(encryptValue, refreshedTasks)
+                                ) {
+                                    nextTasks = refreshedTasks
+                                    markNeverlandBubbleEncryptReceivedToday(encryptValue)
+                                    Log.sports("✅ 浏览任务[$title]完成，获得能量+$energyNum")
+                                } else {
+                                    roundConfirmed = false
+                                    blacklistClassifiedSportsTask(encryptValue, "")
+                                    Log.error(TAG,
+                                        "健康岛浏览泡泡领取未确认成功" +
+                                            "[source=$source,encryptValue=$encryptValue]",
+                                    )
+                                }
+                            } else {
+                                roundConfirmed = false
+                                blacklistClassifiedSportsTask(encryptValue, extractSportsRpcErrorCode(receiveResp))
+                                Log.error(TAG, "浏览任务领取失败[source=$source]: $receiveResp")
+                            }
+                            activeActionIds = emptyList()
+                        }
+                        if (!roundConfirmed) return false
+                        bubbleTasks = nextTasks ?: break
                     }
                 }
 
@@ -8228,9 +8113,10 @@ class AntSports : ModelTask() {
                 } else if (!foundActionable) {
                     Log.sports("没有可领取的泡泡任务")
                 }
-                return queriedAny && rewardsConfirmed && !ApplicationHookConstants.isOffline()
+                return queriedAny && !ApplicationHookConstants.isOffline()
             } catch (t: Throwable) {
                 if (t is CancellationException || t is InterruptedException) throw t
+                activeActionIds.forEach { blacklistClassifiedSportsTask(it, "") }
                 Log.printStackTrace(TAG, "neverlandPickAllBubble err:", t)
                 return false
             }
@@ -9321,17 +9207,6 @@ class AntSports : ModelTask() {
                 "V202409061650",  ///< [5] 守护体育梦
                 ""               ///< [6] 自动查询主题列表
             )
-        }
-    }
-
-    /**
-     * @brief 慈善捐能量模式
-     */
-    interface DonateCharityCoinType {
-        companion object {
-            const val ONE = 0
-            // 保留原 ALL 选项的文案，方便以后扩充
-            val nickNames = arrayOf("捐赠一个项目", "捐赠所有项目")
         }
     }
 
