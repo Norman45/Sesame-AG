@@ -26,10 +26,15 @@ object ModuleStatus {
         return FrameworkInfo(displayName, classifyFrameworkName(displayName))
     }
 
-    /** 免 root 注入框架（LSPatch 一类）：不带 Xposed 管理器，走集成/本地补丁注入。 */
+    /**
+     * 免 root 注入框架（LSPatch / NPatch 一类）：不带 Xposed 管理器，走集成/本地补丁注入。
+     *
+     * NPatch 是 LSPatch 的续作分支，同样支持 libxposed API 102，运行时名称上报为 "NPatch"，
+     * 不含 "lspatch"，因此这里单独匹配，否则免 root 模式不会开启、执行条件仍要求 shell 执行器。
+     */
     fun isRootlessFramework(officialName: String?): Boolean {
-        val name = officialName?.trim() ?: return false
-        return name.lowercase().contains("lspatch")
+        val name = officialName?.trim()?.lowercase() ?: return false
+        return name.contains("lspatch") || name.contains("npatch")
     }
 
     fun classifyFrameworkName(frameworkName: String?): FrameworkCategory {
