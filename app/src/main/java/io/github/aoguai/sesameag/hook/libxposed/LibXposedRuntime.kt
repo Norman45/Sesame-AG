@@ -31,6 +31,12 @@ internal class LibXposedRuntime(
             return
         }
 
+        val frameworkName = runCatching { module.frameworkName }.getOrDefault("Unknown")
+        val apiVersion = runCatching { module.apiVersion }.getOrDefault(0)
+        // 免 root 框架必须在校验模块身份前登记：NPatch 会给模块合成非主用户 uid，
+        // 不先登记会被 module_non_primary_user 挡在入口。
+        RuntimeIdentityGuard.setRootlessFramework(ModuleStatus.isRootlessFramework(frameworkName))
+
         val identityDecision = RuntimeIdentityGuard.verifyModuleLoaded(module.moduleApplicationInfo)
         if (!identityDecision.accepted) {
             Log.e(TAG, "module=${General.MODULE_PACKAGE_NAME} instance_rejected: ${identityDecision.reasonCode} process=${param.processName}")
@@ -40,8 +46,6 @@ internal class LibXposedRuntime(
         }
 
         processName = param.processName
-        val frameworkName = runCatching { module.frameworkName }.getOrDefault("Unknown")
-        val apiVersion = runCatching { module.apiVersion }.getOrDefault(0)
         if (!ModuleStatus.isSupportedLsposedFramework(frameworkName, apiVersion)) {
             // 0.1.4 行为：不因框架名称/API 版本拦截，仅告警后继续加载（兼容 LSPatch 等免 root 注入）。
             Log.w(TAG, "module=${General.MODULE_PACKAGE_NAME} Non-LSPosed runtime: $frameworkName API $apiVersion process=${param.processName}, continuing")

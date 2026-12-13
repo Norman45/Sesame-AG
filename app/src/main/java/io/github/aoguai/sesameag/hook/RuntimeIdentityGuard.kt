@@ -52,13 +52,29 @@ object RuntimeIdentityGuard {
     private val attachedIdentity get() = state.attachedIdentity
     private val lastDecision get() = state.lastDecision
 
+    /**
+     * 免 root 注入框架（LSPatch / NPatch）由框架合成模块的 ApplicationInfo，uid 不一定落在主用户区间，
+     * NPatch 实测会给出非主用户 uid。此时不把“模块不在主用户”作为拒绝理由，只记录；目标应用一侧的用户校验始终保留。
+     */
+    @Volatile private var tolerateModuleForeignUser = false
+
+    fun setRootlessFramework(rootless: Boolean) {
+        tolerateModuleForeignUser = rootless
+    }
+
     fun verifyModuleLoaded(applicationInfo: ApplicationInfo): RuntimeIdentityDecision = updates.execute {
         val packageName = applicationInfo.packageName.orEmpty()
         val sourceDir = applicationInfo.sourceDir.orEmpty()
         val userId = androidUserId(applicationInfo.uid)
+        if (userId != PRIMARY_ANDROID_USER_ID && tolerateModuleForeignUser) {
+            android.util.Log.w(
+                "ApplicationHook",
+                "module=${General.MODULE_PACKAGE_NAME} module_user_tolerated uid=${applicationInfo.uid} user=$userId rootless=true",
+            )
+        }
         val decision = when {
             packageName != General.MODULE_PACKAGE_NAME -> reject("module_package_mismatch")
-            userId != PRIMARY_ANDROID_USER_ID -> reject("module_non_primary_user")
+            userId != PRIMARY_ANDROID_USER_ID && !tolerateModuleForeignUser -> reject("module_non_primary_user")
             sourceDir.isBlank() -> reject("module_source_missing")
             else -> {
                 state = state.copy(moduleSnapshot = ModuleSnapshot(applicationInfo.uid, sourceDir))
@@ -92,7 +108,8 @@ object RuntimeIdentityGuard {
                 reject("target_application_process_mismatch")
             userId != PRIMARY_ANDROID_USER_ID -> reject("target_non_primary_user")
             sourceDir.isBlank() -> reject("target_source_missing")
-            androidUserId(module.uid) != PRIMARY_ANDROID_USER_ID -> reject("module_non_primary_user")
+            androidUserId(module.uid) != PRIMARY_ANDROID_USER_ID && !tolerateModuleForeignUser ->
+                reject("module_non_primary_user")
             else -> {
                 state = state.copy(
                     targetSnapshot = TargetSnapshot(applicationInfo.uid, sourceDir, targetProcessName),
