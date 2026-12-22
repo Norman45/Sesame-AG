@@ -302,6 +302,9 @@ class ApplicationHook {
                         AuthCodeHelper.init(classLoader!!)
 
                         initVersionInfo(packageName)
+                        // 自动过滑块验证：监控验证码页面与对话框，命中后自动滑动（开关实时生效）。
+                        runCatching { SlideCaptchaManager.install(classLoader!!) }
+                            .onFailure { Log.printStackTrace(TAG, "自动过滑块安装失败", it) }
                         // Service 可能已在身份确认期间创建，补接被延后的初始化。
                         if (service != null && (!init || pendingInit)) {
                             ensureMainTask()

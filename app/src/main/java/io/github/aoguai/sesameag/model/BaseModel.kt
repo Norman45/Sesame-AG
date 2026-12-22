@@ -34,6 +34,7 @@ class BaseModel : Model() {
     override fun getFields(): ModelFields {
         val modelFields = ModelFields()
         modelFields.addField(stayAwake) // 是否保持唤醒状态
+        modelFields.addField(autoSlideCaptcha) // 自动过滑块验证
         modelFields.addField(manualTriggerAutoSchedule) // 手动触发是否自动安排下次执行
         modelFields.addField(checkInterval) // 执行间隔时间
         modelFields.addField(offlineCooldown) // 离线冷却时间
@@ -95,6 +96,14 @@ class BaseModel : Model() {
         val stayAwake: BooleanModelField =
             BooleanModelField("stayAwake", "保持唤醒", false).withDesc(
                 "任务执行时保持 CPU 唤醒，不保持屏幕常亮。",
+            )
+
+        /**
+         * 自动过滑块验证
+         */
+        val autoSlideCaptcha: BooleanModelField =
+            BooleanModelField("autoSlideCaptcha", "自动过滑块验证", true).withDesc(
+                "出现\"向右滑动验证 / 拖动滑块\"验证码时自动完成滑动，无需手动操作。",
             )
 
         /**
