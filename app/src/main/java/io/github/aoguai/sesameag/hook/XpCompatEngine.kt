@@ -2,6 +2,7 @@ package io.github.aoguai.sesameag.hook
 
 import io.github.aoguai.sesameag.util.Log
 import java.lang.reflect.Constructor
+import java.lang.reflect.Executable
 import java.lang.reflect.Member
 
 /**
@@ -21,10 +22,14 @@ object XpCompatEngine {
      */
     @JvmStatic
     fun hookMethod(method: Member, callback: XC_MethodHook) {
-        ApplicationHook.requireXposedInterface().hook(method).intercept { chain ->
+        // libxposed 102 的 hook(...) 只接受 Executable（Method/Constructor）。
+        val executable = method as? Executable
+            ?: throw IllegalArgumentException("仅支持方法或构造函数: $method")
+        ApplicationHook.requireXposedInterface().hook(executable).intercept { chain ->
             val param = XC_MethodHook.MethodHookParam()
             param.thisObject = chain.thisObject
-            param.args = chain.args
+            // Chain.args 是 List，MethodHookParam.args 是数组；移植代码只读不写，复制即可。
+            param.args = chain.args.toTypedArray()
             try {
                 callback.dispatchBefore(param)
             } catch (t: Throwable) {

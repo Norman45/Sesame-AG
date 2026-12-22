@@ -10,6 +10,7 @@ import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
+import io.github.aoguai.sesameag.util.Log
 import java.lang.ref.WeakReference
 import java.util.ArrayList
 import java.util.concurrent.ConcurrentHashMap
