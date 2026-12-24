@@ -798,6 +798,13 @@ object AntFarmRpcCall {
             ),
         )
 
+    @JvmStatic
+    fun makeSnack(count: Int): String =
+        requestString(
+            "com.alipay.antfarm.makeSnack",
+            "[{\"count\":$count,\"requestType\":\"NORMAL\",\"sceneCode\":\"ANTFARM\",\"source\":\"H5\"}]",
+        )
+
     // 惊喜礼包
     @JvmStatic
     fun drawLotteryPlus(): String =
@@ -1367,6 +1374,13 @@ object AntFarmRpcCall {
         "com.alipay.antfarm.enterAiKitchen",
         JSONArray().put(JSONObject().put("requestType", "RPC").put("sceneCode", "ANTFARM")
             .put("source", "aikitchen_daily")).toString(),
+    )
+
+    @JvmStatic
+    fun receiveAiKitchenDollReward(seasonId: String): String = requestString(
+        "com.alipay.antfarm.receiveAiKitchenDollReward",
+        JSONArray().put(JSONObject().put("seasonId", seasonId).put("requestType", "RPC")
+            .put("sceneCode", "ANTFARM").put("source", "aikitchen_daily")).toString(),
     )
 
     @JvmStatic
