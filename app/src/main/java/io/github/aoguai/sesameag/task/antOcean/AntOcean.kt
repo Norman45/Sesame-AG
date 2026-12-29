@@ -26,7 +26,6 @@ import io.github.aoguai.sesameag.task.common.NonDurationGameTask
 import io.github.aoguai.sesameag.task.common.TaskFlowAction
 import io.github.aoguai.sesameag.task.common.TaskFlowActionResult
 import io.github.aoguai.sesameag.task.common.TaskFlowAdapter
-import io.github.aoguai.sesameag.task.common.TaskFlowDecision
 import io.github.aoguai.sesameag.task.common.TaskFlowEngine
 import io.github.aoguai.sesameag.task.common.TaskFlowExecutionState
 import io.github.aoguai.sesameag.task.common.TaskFlowItem
@@ -228,45 +227,45 @@ class AntOcean : ModelTask() {
         modelFields.addField(
             BooleanModelField("dailyOceanTask", "海洋任务 | 开启", false)
                 .withDesc(
-                    "完成并领取神奇海洋每日任务奖励，为清理和合成提供碎片。",
+                    "完成海洋每日任务并领取碎片等奖励。需要帮好友清理的任务还受清理设置限制。",
                 ).also { dailyOceanTask = it },
         )
         modelFields.addField(
             BooleanModelField("cleanOcean", "清理 | 开启", false)
                 .withDesc(
-                    "执行清理自己和好友海域垃圾的主流程。",
+                    "清理自己海域的垃圾。要帮好友清理，还需打开“帮助好友”。",
                 ).also { cleanOcean = it },
         )
         modelFields.addField(
             ChoiceModelField(
                 "cleanOceanType",
                 "清理 | 动作",
-                CleanOceanType.DONT_CLEAN,
+                CleanOceanType.CLEAN,
                 CleanOceanType.nickNames,
-            ).withDesc("决定列表中的好友是清理还是跳过。").also { cleanOceanType = it },
+            ).withDesc("“选中清理”只帮名单中的好友；“选中不清理”会帮名单以外的好友。").also { cleanOceanType = it },
         )
         modelFields.addField(
             FriendSelectionModelField(
                 "cleanOceanList",
                 "清理 | 好友列表",
-            ).withDesc("配置要参与清理规则的好友列表。").also { cleanOceanList = it },
+            ).withDesc("按上方动作选择要帮助或跳过的好友。选中不清理时，空名单表示不排除任何好友。").also { cleanOceanList = it },
         )
         modelFields.addField(
-            BooleanModelField("cleanOceanFriend", "清理 | 帮助好友", true)
+            BooleanModelField("cleanOceanFriend", "清理 | 帮助好友", false)
                 .withDesc(
-                    "帮助好友清理海域垃圾，需开启“清理 | 开启”。",
+                    "需同时开启清理。按好友名单帮助清理海域，成功后还可能向好友赠送碎片。",
                 ).also { cleanOceanFriend = it },
         )
         modelFields.addField(
             BooleanModelField("exchangeProp", "万能拼图 | 制作", false)
                 .withDesc(
-                    "把重复碎片制作成万能拼图。",
+                    "用重复的海洋碎片制作万能拼图。想保留重复碎片时请关闭。",
                 ).also { exchangeProp = it },
         )
         modelFields.addField(
             BooleanModelField("usePropByType", "万能拼图 | 使用", false)
                 .withDesc(
-                    "在可合成目标鱼类时自动消耗万能拼图。",
+                    "当万能拼图足以补齐鱼类所缺碎片时，自动消耗拼图完成合成。",
                 ).also { usePropByType = it },
         )
         modelFields.addField(
@@ -275,7 +274,7 @@ class AntOcean : ModelTask() {
                 "海洋生态保护 | 范围",
                 ProtectType.DONT_PROTECT,
                 ProtectType.nickNames,
-            ).withDesc("选择申请保护的范围。").also { userprotectType = it },
+            ).withDesc("可关闭申请，或从所选项目中申请全部类型或仅沙滩项目。申请会消耗能量。").also { userprotectType = it },
         )
         modelFields.addField(
             SelectAndCountModelField(
@@ -283,29 +282,29 @@ class AntOcean : ModelTask() {
                 "海洋生态保护 | 列表与目标证书数",
                 LinkedHashMap(),
                 AlipayBeach::getListAsMapperEntity,
-            ).withDesc("选择保护项目并设置目标证书总数。").also { protectOceanList = it },
+            ).withDesc("填写各项目希望持有的证书总数，不是每天新增的数量。达到目标或填 0 后不再申请。").also { protectOceanList = it },
         )
         modelFields.addField(
             BooleanModelField("PDL_task", "潘多拉任务 | 开启", false)
                 .withDesc(
-                    "执行潘多拉活动系列的独立任务与奖励领取。",
+                    "单独完成潘多拉活动任务并领取奖励，无需开启每日海洋任务。",
                 ).also { PDL_task = it },
         )
         modelFields.addField(
             BooleanModelField("aiFishEnable", "海洋摸鱼 | 开启", false)
                 .withDesc(
-                    "执行海洋摸鱼状态查询、开通画鱼、解救被困鱼和消耗摸鱼次数。",
+                    "会尝试开通画鱼、解救被困的鱼，并用掉可用的摸鱼次数。",
                 ).also { aiFishEnable = it },
         )
         modelFields.addField(
             BooleanModelField("aiFishAutoTask", "海洋摸鱼 | 自动做任务", false)
                 .withDesc(
-                    "自动完成并领取海洋摸鱼任务，获取额外摸鱼次数。需开启“海洋摸鱼 | 开启”。",
+                    "开启“海洋摸鱼”后，额外做任务并领奖，获得更多摸鱼机会。",
                 ).also { aiFishAutoTask = it },
         )
         modelFields.addField(
             BooleanModelField("aiFishExchangeCertificate", "海洋摸鱼 | 自动兑换科学证书", false)
-                .withDesc("开启海洋摸鱼后，兑换当前等级可领取的科学证书。")
+                .withDesc("开启“海洋摸鱼”后，自动兑换当前等级可领取的科学证书。")
                 .also { aiFishExchangeCertificate = it },
         )
         return modelFields
@@ -867,16 +866,24 @@ class AntOcean : ModelTask() {
             }
 
             val initialHome = queryAiFishHomepage(logSummary = true) ?: return
-            val hadGraffiti = initialHome.optJSONObject("myFish")?.optJSONObject("interactVO")
-                ?.opt("graffitiedFlag") == true
             var homeJo: JSONObject? = initialHome
             if (extractAiFishInteractStatus(initialHome) == AI_FISH_STATUS_CAPTURED && rescueAiFish()) {
-                homeJo = queryAiFishHomepage(logSummary = true)
+                val refreshed = queryAiFishHomepage(logSummary = true) ?: return
+                homeJo = refreshed
+                val state = extractAiFishInteractStatus(refreshed)
+                if (state.isBlank() || state == AI_FISH_STATUS_CAPTURED) {
+                    Log.error(TAG, "海洋摸鱼解救后未确认脱困，当前状态=$state")
+                } else {
+                    val remaining = extractAiFishRemainTouchChance(refreshed)
+                    Log.ocean("海洋摸鱼🐟解救成功[状态:$state][剩余次数:${remaining ?: "未知"}]")
+                    Toast.show("海洋摸鱼🐟解救成功")
+                }
             }
 
+            val graffitiedNow = homeJo?.optJSONObject("myFish")?.optJSONObject("interactVO")
+                ?.opt("graffitiedFlag") == true
             if (aiFishAutoTask?.value == true) {
-                val graffitiAfterRescue = homeJo?.optJSONObject("myFish")?.optJSONObject("interactVO")?.opt("graffitiedFlag")
-                if (hadGraffiti && graffitiAfterRescue != false) {
+                if (graffitiedNow) {
                     val restore = runAiFishTaskFlow(AI_FISH_RESTORE_SCENE_CODE)
                     if (restore?.progressChanged == true) homeJo = queryAiFishHomepage(logSummary = false)
                 }
@@ -886,7 +893,7 @@ class AntOcean : ModelTask() {
                 }
             }
 
-            if (hadGraffiti) {
+            if (graffitiedNow) {
                 val graffitied = homeJo?.optJSONObject("myFish")?.optJSONObject("interactVO")
                     ?.opt("graffitiedFlag") as? Boolean
                 when (graffitied) {
@@ -1079,10 +1086,6 @@ class AntOcean : ModelTask() {
                 Log.ocean("海洋摸鱼🐟解救失败：${extractOceanResultDesc(jo)}")
                 return false
             }
-            val remainChance = extractAiFishRemainTouchChance(jo)
-            val fishInteractStatus = extractAiFishInteractStatus(jo)
-            Log.ocean("海洋摸鱼🐟解救成功[状态:$fishInteractStatus][剩余次数:${remainChance ?: 0}]")
-            Toast.show("海洋摸鱼🐟解救成功")
             true
         } catch (t: Throwable) {
             Log.runtime(TAG, "rescueAiFish err:")
@@ -1137,6 +1140,7 @@ class AntOcean : ModelTask() {
                     JSONObject()
                         .put("taskInfo", taskInfo)
                         .put("taskBaseInfo", taskBaseInfo)
+                    .put("bizInfo", bizInfo)
                         .put("taskRights", taskRights)
                         .put("awardCount", awardCount)
                         .put("taskMode", taskBaseInfo.optString("taskMode"))
@@ -1151,6 +1155,8 @@ class AntOcean : ModelTask() {
                         actionType = if (restoreScene) taskBaseInfo.optString("taskProdPlayType") else "",
                         blacklistKeys = listOf(taskType, taskTitle),
                         raw = raw,
+                        current = parseOceanTaskProgressInt(taskRights, "rightsTimes"),
+                        limit = parseOceanTaskProgressInt(taskRights, "rightsTimesLimit")?.takeIf { it > 0 },
                         progress = "progress=${taskBaseInfo.opt("taskProgress")}/${taskBaseInfo.opt("taskRequire")} " +
                             "rights=${taskRights.opt("rightsTimes")}/${taskRights.opt("rightsTimesLimit")} " +
                             "received=${taskRights.opt("alreadyReceiveAwardCount")} award=$awardCount",
@@ -1163,7 +1169,8 @@ class AntOcean : ModelTask() {
         override fun mapPhase(item: TaskFlowItem): TaskFlowPhase =
             when {
                 isRewardReadyStatus(item.status) -> {
-                    if (restoreScene && item.raw?.optJSONObject("taskRights")?.optBoolean("directReceiveAward") == true) {
+                    val rights = item.raw?.optJSONObject("taskRights")
+                    if (restoreScene && rights?.optBoolean("directReceiveAward") == true) {
                         TaskFlowPhase.BUSINESS_ACTION
                     } else TaskFlowPhase.REWARD_READY
                 }
@@ -1172,7 +1179,21 @@ class AntOcean : ModelTask() {
                     item.status == "DONE" ||
                     item.status == "COMPLETED" -> TaskFlowPhase.TERMINAL
 
-                item.status == TaskStatus.TODO.name -> TaskFlowPhase.READY_TO_COMPLETE
+                !restoreScene && item.raw?.optJSONObject("taskRights")?.let { rights ->
+                    val received = rights.optInt("alreadyReceiveAwardCount", -1)
+                    received >= 0 && rights.optInt("rightsTimes", -1) > received &&
+                        rights.opt("directReceiveAward") == false
+                } == true -> TaskFlowPhase.REWARD_READY
+
+                item.status == TaskStatus.TODO.name -> {
+                    // 转化任务由游戏推进，摸鱼列表返回可领取后才执行领奖。
+                    if (!restoreScene && GameCenterPlayRpcCall.describeTask(item.raw).isGameTask &&
+                        GameCenterPlayRpcCall.resolveTaskAction(item.raw).action in setOf(
+                            GameCenterPlayRpcCall.TaskAction.DEFERRED,
+                            GameCenterPlayRpcCall.TaskAction.OWNER_BUSINESS,
+                        )
+                    ) TaskFlowPhase.BUSINESS_ACTION else TaskFlowPhase.READY_TO_COMPLETE
+                }
 
                 else -> TaskFlowPhase.UNKNOWN
             }
@@ -1210,9 +1231,15 @@ class AntOcean : ModelTask() {
                     )
                 }
                 Log.ocean("摸鱼任务🧾️[${item.title}]时长已上报")
-                // 时长 ACK 后显式完成摸鱼任务（抓包证实真实闭环为 submitUserPlayDurationAction → antiep.finishTask），
-                // 与同文件海洋任务路径 finishOceanGameTask 的融合模式一致
-                return handleAiFishFinishTask(item)
+                // 抓包中时长上报后任务列表直接转为 FINISHED，再由原任务列表确认与领奖，不额外提交普通完成动作。
+                return TaskFlowActionResult.defer(
+                    deferredReason = DeferredReason.STATE_CONFIRMATION,
+                    message = "摸鱼游戏时长已上报，回查任务列表及奖励",
+                    rpc = "GameCenterPlayRpcCall.submit",
+                    raw = duration.raw,
+                    detail = aiFishTaskActionDetail(item, "playDuration"),
+                    refreshAfterAction = true,
+                ).copy(submissionStarted = true)
             }
             if (gameDecision.action == GameCenterPlayRpcCall.TaskAction.LEGACY_EXTERNAL_REPORT && mappedTask != null) {
                 return kotlinx.coroutines.runBlocking {
@@ -1220,7 +1247,7 @@ class AntOcean : ModelTask() {
                         detail = aiFishTaskActionDetail(item, "gameReport"), logger = Log::ocean)
                 }
             }
-            if (gameDecision.action == GameCenterPlayRpcCall.TaskAction.DEFERRED &&
+            if (gameDecision.action in setOf(GameCenterPlayRpcCall.TaskAction.DEFERRED, GameCenterPlayRpcCall.TaskAction.OWNER_BUSINESS) &&
                 GameCenterPlayRpcCall.describeTask(item.raw).isGameTask) {
                 return TaskFlowActionResult.defer(DeferredReason.PREREQUISITE_PENDING, gameDecision.reason)
                     .copy(submissionStarted = false)
@@ -1258,10 +1285,23 @@ class AntOcean : ModelTask() {
                     continueCurrentRoundOnFailure = true,
                 )
             }
+            val rightsFailed = result.opt("provideRightsSuccess") == false
+            if (rightsFailed && (action == "receiveTaskAward" ||
+                    item.raw?.optJSONObject("taskRights")?.optBoolean("directReceiveAward") == true)
+            ) {
+                return TaskFlowActionResult.failure(
+                    failureType = classifyOceanTaskFailure(result),
+                    code = extractOceanTaskFailureCode(result),
+                    message = result.optString("errorMsg").ifBlank { "摸鱼任务权益发放失败" },
+                    rpc = rpc, raw = result.toString(), detail = detail, continueCurrentRoundOnFailure = true,
+                ).copy(submissionStarted = true)
+            }
             val graffitied = if (restoreScene) queryAiFishHomepage(logSummary = false)
                 ?.optJSONObject("myFish")?.optJSONObject("interactVO")?.opt("graffitiedFlag") as? Boolean else null
-            val increased = result.optInt("incAwardCount") > 0 ||
-                (result.optJSONObject("finishAwardResultVO")?.optInt("deltaAwardCount") ?: 0) > 0
+            val delta = maxOf(result.optInt("incAwardCount"),
+                result.optJSONObject("finishAwardResultVO")?.optInt("deltaAwardCount") ?: 0)
+            val increased = delta > 0 && !rightsFailed
+            if (increased && !restoreScene) Log.ocean("海洋摸鱼任务[${item.title}]奖励增加 $delta")
             return TaskFlowActionResult.success(
                 refreshAfterAction = true,
                 progressChanged = increased || restoreScene && graffitied == false,
@@ -1276,16 +1316,23 @@ class AntOcean : ModelTask() {
             val afterBase = current.raw?.optJSONObject("taskBaseInfo") ?: return false
             val beforeRights = previous.raw?.optJSONObject("taskRights") ?: return false
             val afterRights = current.raw?.optJSONObject("taskRights") ?: return false
-            return (afterBase.optInt("taskProgress") > beforeBase.optInt("taskProgress") ||
-                afterRights.optInt("rightsTimes") > beforeRights.optInt("rightsTimes") ||
-                afterRights.optInt("alreadyReceiveAwardCount") > beforeRights.optInt("alreadyReceiveAwardCount"))
+            if (mapPhase(previous) == TaskFlowPhase.REWARD_READY) {
+                val received = beforeRights.optInt("alreadyReceiveAwardCount", -1)
+                return received >= 0 && afterRights.optInt("alreadyReceiveAwardCount", -1) > received
+            }
+            return listOf("taskProgress", "rightsTimes", "alreadyReceiveAwardCount").any { key ->
+                val before = if (key == "taskProgress") beforeBase else beforeRights
+                val after = if (key == "taskProgress") afterBase else afterRights
+                val value = before.optInt(key, -1)
+                value >= 0 && after.optInt(key, -1) > value
+            }
         }
 
         override fun actionKey(item: TaskFlowItem, action: TaskFlowAction): String {
             if (restoreScene) return "${action.logName}:${item.sceneCode}:${item.type}"
             val game = GameCenterPlayRpcCall.describeTask(item.raw)
             return "${action.logName}:${item.sceneCode}:${item.type}:" +
-                "${game.gameAppId}:${game.source}:${game.gameTaskType}:${game.contract?.playTime}"
+                "${game.gameAppId}:${game.source}:${game.gameTaskType}:${game.contract?.playTime}:${item.progress}"
         }
 
         override fun logInfo(message: String) {
@@ -1321,7 +1368,10 @@ class AntOcean : ModelTask() {
 
     private fun touchAiFish(homeJo: JSONObject) {
         try {
-            var remainTouchChance = extractAiFishRemainTouchChance(homeJo) ?: 0
+            var remainTouchChance = extractAiFishRemainTouchChance(homeJo) ?: run {
+                Log.error(TAG, "海洋摸鱼🐟未返回剩余次数")
+                return
+            }
             if (remainTouchChance <= 0) {
                 Log.ocean("海洋摸鱼🐟当前无可用摸鱼次数")
                 return
@@ -1335,15 +1385,13 @@ class AntOcean : ModelTask() {
                 val response = AntOceanRpcCall.touchAiFish()
                 val result = JsonUtil.parseJSONObjectOrNull(response) ?: break
                 if (result.optString("resultCode") in setOf("USER_CAPTURED", "FISH_ALREADY_CAPTURED")) {
-                    Log.error(TAG, "海洋摸鱼🐟当前鱼已不可操作，停止本轮摸鱼 raw=$result")
+                    Log.error(TAG, "海洋摸鱼🐟当前鱼已不可操作，停止本轮摸鱼 code=${result.optString("resultCode")}")
                     break
                 }
                 if (!ResChecker.checkRes(TAG, "海洋摸鱼执行失败:", result)) {
                     Log.ocean("海洋摸鱼🐟摸鱼失败：${extractOceanResultDesc(result)}")
                     break
                 }
-                touchCount += 1
-
                 val rewardName = extractAiFishRewardName(result)
                 val energyGain = extractAiFishRewardEnergy(result)
                 val captureName =
@@ -1368,19 +1416,14 @@ class AntOcean : ModelTask() {
                 }
 
                 val nextRemainTouchChance = extractAiFishRemainTouchChance(result)
-                val stateChanged = nextRemainTouchChance != null && nextRemainTouchChance != remainTouchChance
-                if (!stateChanged && energyGain <= 0 && captureName.isBlank()) {
-                    Log.ocean("海洋摸鱼🐟本次未观测到次数变化或奖励，停止循环避免空转")
+                    ?: queryAiFishHomepage(logSummary = false)?.let(::extractAiFishRemainTouchChance)
+                if (nextRemainTouchChance == null || nextRemainTouchChance >= remainTouchChance) {
+                    if (energyGain > 0) touchCount++
+                    Log.ocean("海洋摸鱼🐟未确认次数减少，停止本轮摸鱼")
                     break
                 }
-                remainTouchChance =
-                    if (nextRemainTouchChance != null) {
-                        nextRemainTouchChance
-                    } else {
-                        val refreshedHome = queryAiFishHomepage(logSummary = false)
-                        extractAiFishRemainTouchChance(refreshedHome ?: JSONObject())
-                            ?: (remainTouchChance - 1).coerceAtLeast(0)
-                    }
+                touchCount++
+                remainTouchChance = nextRemainTouchChance
             }
             if (touchCount > 0) {
                 Log.ocean("海洋摸鱼🐟本次共摸鱼${touchCount}次获得${totalEnergy}g能量")
@@ -1395,7 +1438,7 @@ class AntOcean : ModelTask() {
         payload
             .optJSONObject("myFish")
             ?.optJSONObject("interactVO")
-            ?.optInt("remainTouchChance")
+            ?.let { parseOceanTaskProgressInt(it, "remainTouchChance") }?.takeIf { it >= 0 }
 
     private fun extractAiFishInteractStatus(payload: JSONObject): String =
         payload
@@ -2205,16 +2248,11 @@ class AntOcean : ModelTask() {
 
     private suspend fun receiveTaskAward(): TaskFlowRunResult? {
         try {
-            val adapter = OceanTaskFlowAdapter()
             val result = TaskFlowEngine(
-                adapter = adapter,
+                adapter = OceanTaskFlowAdapter(),
                 roundSleepMs = 425L,
                 executionState = oceanTaskExecutionState,
             ).run()
-            if (result.completed && adapter.canMarkTasksDoneForToday()) {
-                Status.setFlagToday(StatusFlags.FLAG_ANTOCEAN_TASKS_DONE)
-                Log.ocean("海洋任务🌊今日已确认完成")
-            }
             refreshOceanHomeIfNeeded("任务领奖/清理后")
             return result
         } catch (e: JSONException) {
@@ -2232,7 +2270,6 @@ class AntOcean : ModelTask() {
         return object : TaskFlowAdapter by OceanTaskFlowAdapter(rewardSource = "ANT_FOREST") {
             override val flowName = "快递海洋碎片"
             override val stateScope: String = flowName
-            override fun isFlowHandledToday(): Boolean = false
 
             override fun query(): JSONObject {
                 if (!entered) {
@@ -2256,18 +2293,11 @@ class AntOcean : ModelTask() {
     }
 
     private inner class OceanTaskFlowAdapter(private val rewardSource: String? = null) : TaskFlowAdapter {
-        private var querySucceeded = false
-        private var latestItems: List<TaskFlowItem> = emptyList()
-        private var unknownPhaseSeen = false
-        private var unknownFailureSeen = false
         private val handledChannelGames = mutableSetOf<String>()
 
         override val moduleName: String = TASK_BLACKLIST_MODULE
         override val flowName: String = "神奇海洋任务"
         override val continueCurrentRoundOnRetryableFailure: Boolean = true
-
-        override fun isFlowHandledToday(): Boolean =
-            Status.hasFlagToday(StatusFlags.FLAG_ANTOCEAN_TASKS_DONE)
 
         override fun query(): JSONObject {
             val response = AntOceanRpcCall.queryTaskList()
@@ -2276,33 +2306,24 @@ class AntOcean : ModelTask() {
                 .put("resultDesc", "queryTaskList返回空或无法解析")
         }
 
-        override fun isQuerySuccess(response: JSONObject): Boolean {
-            val tasks = response.optJSONArray("antOceanTaskVOList")
-            querySucceeded = ResChecker.checkRes(TAG, response) && tasks != null
-            return querySucceeded
+        override fun isQuerySuccess(response: JSONObject): Boolean =
+            ResChecker.checkRes(TAG, response) && response.optJSONArray("antOceanTaskVOList") != null
+
+        override fun isQueryComplete(response: JSONObject): Boolean {
+            val tasks = response.optJSONArray("antOceanTaskVOList") ?: return false
+            return (0 until tasks.length()).all { !tasks.optJSONObject(it)?.optString("taskType").isNullOrBlank() }
         }
 
         override fun extractItems(response: JSONObject): List<TaskFlowItem> {
-            val taskList = response.optJSONArray("antOceanTaskVOList")
-            if (taskList == null) {
-                latestItems = emptyList()
-                return emptyList()
-            }
+            val taskList = response.optJSONArray("antOceanTaskVOList") ?: return emptyList()
             val items = mutableListOf<TaskFlowItem>()
             for (i in 0 until taskList.length()) {
-                val task = taskList.optJSONObject(i)
-                if (task == null) {
-                    unknownPhaseSeen = true
-                    continue
-                }
+                val task = taskList.optJSONObject(i) ?: continue
                 val bizInfo = parseJSONObject(task.opt("bizInfo")) ?: JSONObject()
                 val extendInfo = parseJSONObject(task.opt("extend")) ?: JSONObject()
                 val prodPlayParam = parseJSONObject(task.opt("prodPlayParam")) ?: JSONObject()
                 val taskType = task.optString("taskType").trim()
-                if (taskType.isBlank()) {
-                    unknownPhaseSeen = true
-                    continue
-                }
+                if (taskType.isBlank()) continue
                 val taskTitle = bizInfo.optString("taskTitle", taskType).trim().ifBlank { taskType }
                 val sceneCode = task.optString("sceneCode").trim()
                 val taskStatus = task.optString("taskStatus").trim()
@@ -2347,7 +2368,6 @@ class AntOcean : ModelTask() {
                     ),
                 )
             }
-            latestItems = items
             if (items.any { isConsecutiveVisitTaskWaitingForLaterDay(it, mapPhase(it)) }) {
                 Status.setFlagToday(StatusFlags.FLAG_ANTOCEAN_CONSECUTIVE_VISIT_DONE)
             }
@@ -2417,9 +2437,15 @@ class AntOcean : ModelTask() {
                         GameCenterPlayRpcCall.TaskAction.DEFERRED,
                         GameCenterPlayRpcCall.TaskAction.OWNER_BUSINESS,
                     ) -> TaskFlowPhase.BUSINESS_ACTION
+                    descriptor.externalGameCenterUrl != null -> phase
                     descriptor.objects.any { it.opt("autoCompleteTask") == false } &&
                         descriptor.objects.any { it.optString("categorizationFirstLevel") == "Exchange" } &&
                         descriptor.objects.none { it.optBoolean("isStrollTask") } -> TaskFlowPhase.BUSINESS_ACTION
+                    item.type in setOf("DAOLIU_MAYIAFU", "DAOLIU_diantao", "XDDQ_QDRW_HAIYANG") &&
+                        !descriptor.isGameTask && descriptor.objects.any {
+                            it.optString("taskJumpUrl").isNotBlank() &&
+                                (it.opt("autoCompleteTask") == false || it.optBoolean("finishJump"))
+                        } -> TaskFlowPhase.BUSINESS_ACTION
                     else -> phase
                 }
             }
@@ -2437,10 +2463,11 @@ class AntOcean : ModelTask() {
             if (receipt?.optBoolean("provideRightsSuccess") == true && receipt.optInt("incAwardCount") > 0) {
                 return true
             }
-            val refreshed = items.firstOrNull { isSameTask(item, it) } ?: return null
-            val before = item.raw?.optString("alreadyReceiveAwardCount")?.toIntOrNull() ?: return null
-            val after = refreshed.raw?.optString("alreadyReceiveAwardCount")?.toIntOrNull() ?: return null
-            return if (after > before) true else null
+            val refreshed = items.singleOrNull { isSameTask(item, it) } ?: return false
+            if (isRewardReceivedStatus(refreshed.status)) return true
+            val before = item.raw?.optString("alreadyReceiveAwardCount")?.toIntOrNull() ?: return false
+            val after = refreshed.raw?.optString("alreadyReceiveAwardCount")?.toIntOrNull() ?: return false
+            return after > before
         }
 
         override fun hasProgress(previous: TaskFlowItem, current: TaskFlowItem): Boolean {
@@ -2474,11 +2501,11 @@ class AntOcean : ModelTask() {
             return false
         }
 
-        override fun isBlacklisted(item: TaskFlowItem): Boolean {
+        override fun isBlacklisted(item: TaskFlowItem, autoBlacklist: Set<String>?): Boolean {
             if (shouldBypassOceanBlacklist(item)) {
                 return false
             }
-            val blacklisted = super<TaskFlowAdapter>.isBlacklisted(item)
+            val blacklisted = super<TaskFlowAdapter>.isBlacklisted(item, autoBlacklist)
             if (blacklisted) {
                 logOceanTaskOnce("海洋任务🌊[${item.title}]已在黑名单中，跳过处理")
             }
@@ -2520,7 +2547,7 @@ class AntOcean : ModelTask() {
                     detail = oceanTaskActionDetail(item, "receiveTaskAward"),
                 )
             }
-            if (isOceanTaskRpcSuccess(result)) {
+            if (isOceanTaskRpcSuccess(result) && result.opt("provideRightsSuccess") != false) {
                 val awardCount = item.raw?.optString("awardCount", "0") ?: "0"
                 Log.ocean("海洋奖励🌊[${item.title}]领取请求已受理，回查 $awardCount 拼图奖励")
                 markOceanHomeRefreshNeeded()
@@ -2627,17 +2654,6 @@ class AntOcean : ModelTask() {
                 "${game.gameAppId}:${game.source}:${game.gameTaskType}:${game.contract?.playTime}:${item.progress}"
         }
 
-        override fun afterFailure(
-            item: TaskFlowItem,
-            action: TaskFlowAction,
-            result: TaskFlowActionResult,
-            decision: TaskFlowDecision,
-        ) {
-            if (result.failureType == TaskRpcFailureType.UNKNOWN_NEEDS_REVIEW) {
-                unknownFailureSeen = true
-            }
-        }
-
         override fun onQueryFailed(response: JSONObject) {
             val code = extractOceanTaskFailureCode(response).ifBlank { "未知" }
             val missingList = if (response.optJSONArray("antOceanTaskVOList") == null) "，未返回任务列表" else ""
@@ -2648,7 +2664,6 @@ class AntOcean : ModelTask() {
             item: TaskFlowItem,
             phase: TaskFlowPhase,
         ) {
-            unknownPhaseSeen = true
             Log.error(
                 TAG,
                 "$flowName[未知状态：${item.title}] taskId=${item.id.ifBlank { "UNKNOWN" }} " +
@@ -2662,39 +2677,6 @@ class AntOcean : ModelTask() {
 
         override fun logError(message: String) {
             Log.error(TAG, message)
-        }
-
-        fun canMarkTasksDoneForToday(): Boolean {
-            if (!querySucceeded || latestItems.isEmpty() || unknownPhaseSeen || unknownFailureSeen) {
-                return false
-            }
-            for (item in latestItems) {
-                val phase = mapPhase(item)
-                if (Status.hasFlagToday(StatusFlags.FLAG_ANTOCEAN_HELP_CLEAN_ALL_FRIEND_LIMIT) &&
-                    isHelpFriendCleanTask(item.type) &&
-                    phase != TaskFlowPhase.REWARD_READY &&
-                    phase != TaskFlowPhase.TERMINAL
-                ) {
-                    return false
-                }
-                if (shouldSkipByTodayState(item)) {
-                    continue
-                }
-                if (phase == TaskFlowPhase.UNKNOWN) {
-                    return false
-                }
-                if (phase == TaskFlowPhase.TERMINAL) {
-                    continue
-                }
-                if (isConsecutiveVisitTaskWaitingForLaterDay(item, phase)) {
-                    continue
-                }
-                if (phase != TaskFlowPhase.REWARD_READY && isBlacklisted(item)) {
-                    continue
-                }
-                return false
-            }
-            return true
         }
 
         private fun isConsecutiveVisitTaskWaitingForLaterDay(
@@ -2895,19 +2877,24 @@ class AntOcean : ModelTask() {
                 rpc = "GameCenterPlayRpcCall.queryGameCenterHome",
                 raw = home.raw,
             )
+        var completedAny = false
+        var firstFailure: TaskFlowActionResult? = null
+        var lastRaw = ""
         for (index in 0 until games.length()) {
             val game = games.optJSONObject(index) ?: continue
             val gameId = game.optString("gameId")
             val appId = game.optString("appId")
             if (gameId.isBlank() || appId.isBlank() || !handledGames.add("${item.id}:${item.progress}:$gameId")) continue
-            val consult = GameCenterPlayRpcCall.consultGameFloatingBall(gameId, source, source, trafficDriverId)
+            val gameModuleId = game.optString("gameModuleId").ifBlank { game.optString("moduleId") }.ifBlank { source }
+            val consult = GameCenterPlayRpcCall.consultGameFloatingBall(gameId, gameModuleId, source, trafficDriverId)
             if (!consult.accepted) {
-                return TaskFlowActionResult.failure(
+                if (firstFailure == null) firstFailure = TaskFlowActionResult.failure(
                     failureType = consult.failureType,
                     message = "海洋游戏浮球查询失败",
                     rpc = "GameCenterPlayRpcCall.consultGameFloatingBall",
                     raw = consult.raw,
                 )
+                continue
             }
             val types = consult.response?.optJSONObject("data")?.optJSONArray("floatingBallTypeList") ?: continue
             if ((0 until types.length()).none { types.optString(it) == "CHANNEL_FLOATING_BALL" }) continue
@@ -2916,33 +2903,41 @@ class AntOcean : ModelTask() {
                 GameCenterPlayRpcCall.Contract(appId, (seconds.toLong() + 1).coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), source),
             )
             if (!duration.accepted) {
-                return TaskFlowActionResult.failure(
+                if (firstFailure == null) firstFailure = TaskFlowActionResult.failure(
                     failureType = duration.failureType,
                     message = "海洋游戏时长上报失败",
                     rpc = "GameCenterPlayRpcCall.submit",
                     raw = duration.raw,
                 )
+                continue
             }
             val complete = GameCenterPlayRpcCall.completeGameFloatingBall(
-                gameId, source, source, trafficDriverId, JSONArray().put("CHANNEL_FLOATING_BALL"),
+                gameId, gameModuleId, source, trafficDriverId, JSONArray().put("CHANNEL_FLOATING_BALL"),
             )
+            lastRaw = complete.raw
             if (!complete.accepted) {
-                return TaskFlowActionResult.failure(
+                if (firstFailure == null) firstFailure = TaskFlowActionResult.failure(
                     failureType = complete.failureType,
                     message = "海洋游戏浮球完成失败",
                     rpc = "GameCenterPlayRpcCall.completeGameFloatingBall",
                     raw = complete.raw,
                 )
+                continue
             }
-            Log.ocean("海洋任务🌊[${item.title}]频道浮球请求已受理，任务进度和拼图奖励尚未确认")
+            completedAny = true
+            Log.ocean("海洋任务🌊[${item.title}]频道游戏[$gameId]浮球请求已受理，等待任务列表确认进度")
+        }
+        if (completedAny) {
             return TaskFlowActionResult.defer(
                 deferredReason = DeferredReason.STATE_CONFIRMATION,
-                message = "海洋游戏浮球请求已受理",
+                message = "海洋游戏浮球请求已受理，刷新任务列表确认进度",
                 rpc = "GameCenterPlayRpcCall.completeGameFloatingBall",
-                raw = complete.raw,
+                raw = lastRaw,
+                detail = oceanTaskActionDetail(item, "channelGame"),
                 refreshAfterAction = true,
             ).copy(submissionStarted = true)
         }
+        firstFailure?.let { return it }
         return TaskFlowActionResult.defer(
             deferredReason = DeferredReason.NO_PROGRESS_COOLDOWN,
             message = "本次查询未找到可用频道浮球，未提交试玩",
@@ -2986,11 +2981,15 @@ class AntOcean : ModelTask() {
             )
         }
         Log.ocean("海洋任务🌊[${item.title}]时长已上报")
-        return handleOceanTaskFinish(
-            item = item,
-            response = AntOceanRpcCall.finishGameTask(item.sceneCode, item.type),
-            rpc = "AntOceanRpcCall.finishGameTask",
-        )
+        // 抓包显示时长上报后原任务列表即可转为 FINISHED；保持刷新确认，不额外提交普通完成动作。
+        return TaskFlowActionResult.defer(
+            deferredReason = DeferredReason.STATE_CONFIRMATION,
+            message = "海洋游戏时长已上报，刷新任务列表确认进度",
+            rpc = "GameCenterPlayRpcCall.submit",
+            raw = durationAck.raw,
+            detail = oceanTaskActionDetail(item, "playDuration"),
+            refreshAfterAction = true,
+        ).copy(submissionStarted = true)
     }
 
     private fun handleOceanTaskFinish(
@@ -3303,9 +3302,9 @@ class AntOcean : ModelTask() {
                     }
 
                     "INDEX_GAME_ENTRY_NOTICE" -> {
-                        if (haveNotice) {
-                            val todoTaskNum = extendInfo?.optInt("todoTaskNum", 0) ?: 0
-                            Log.ocean("海洋任务🌊[游戏入口待处理:$todoTaskNum]")
+                        val todoTaskNum = extendInfo?.optInt("todoTaskNum", -1) ?: -1
+                        if (haveNotice || todoTaskNum > 0) {
+                            if (todoTaskNum >= 0) Log.ocean("海洋游戏🌊[入口汇总待办:$todoTaskNum]")
                             needQueryPopup = true
                         }
                     }
