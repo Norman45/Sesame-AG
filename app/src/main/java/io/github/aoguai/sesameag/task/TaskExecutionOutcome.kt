@@ -17,7 +17,7 @@ enum class TaskExecutionOutcome {
     FAILED,
     SKIPPED,
     CANCELLED,
-    /** 本轮存在有到期时间的业务等待。 */
+    /** 存在明确到期时间的业务。 */
     DEFERRED,
 }
 
@@ -27,6 +27,8 @@ internal class TaskExecutionReport(
         ?: AccountSessionCoordinator.currentSession()?.let { AccountSessionIdentity(it.userId, it.sessionEpoch) }
         ?: AccountSessionIdentity("", 0L),
 ) {
+    // 主调度同轮的森林和合种共享限制；独立启动及持久子任务不继承。
+    var forestWritesRestricted = AtomicBoolean(false)
     var executionJob: Job? = current()?.executionJob
     @Volatile
     var startupStage: String = "等待任务协程启动"

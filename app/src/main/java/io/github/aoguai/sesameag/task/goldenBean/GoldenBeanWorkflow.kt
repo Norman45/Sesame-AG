@@ -11,6 +11,7 @@ import io.github.aoguai.sesameag.data.Status
 import io.github.aoguai.sesameag.data.StatusFlags
 import io.github.aoguai.sesameag.hook.ApplicationHookConstants
 import io.github.aoguai.sesameag.hook.rpc.RpcDailyCircuit
+import io.github.aoguai.sesameag.task.TaskExecutionReport
 import io.github.aoguai.sesameag.task.exchange.ExchangeSafety
 import io.github.aoguai.sesameag.util.TimeUtil
 import io.github.aoguai.sesameag.util.UserDataStore
@@ -33,7 +34,6 @@ import io.github.aoguai.sesameag.task.common.TaskFlowSnapshot
 import io.github.aoguai.sesameag.task.common.TaskRpcFailureType
 import io.github.aoguai.sesameag.util.GameTask
 import io.github.aoguai.sesameag.util.Log
-import io.github.aoguai.sesameag.util.TaskBlacklist
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -100,10 +100,11 @@ internal suspend fun GoldenBeanTreasure.runGoldenBeanTreasure() {
             GoldenBeanTreasureSupport.queryMallItems()
         } catch (t: Throwable) {
             if (t is kotlinx.coroutines.CancellationException || t is InterruptedException) throw t
+            TaskExecutionReport.current()?.recordException()
             Log.printStackTrace(GOLDEN_BEAN_BLACKLIST_MODULE, "金豆商城目录暂未完成，保留已有目录与查询进度", t)
         }
     }
-    val attemptedGameActions = TaskFlowExecutionState()
+    val attemptedGameActions = mutableSetOf<String>()
     val identity = RpcDailyCircuit.captureIdentity()
     var taskResults = entryRuns.associateWith { it.runTaskFlow(executeIntervalInt) }
     var confirmedTaskProgress = taskResults.values.any { it.progressed }
@@ -113,15 +114,23 @@ internal suspend fun GoldenBeanTreasure.runGoldenBeanTreasure() {
         } else {
             GoldenBeanTreasureSupport.runGameCenterOpportunityFlow(attemptedGameActions)
         }
-    // 每个入口的 TaskFlow 已刷新至本批结束；只有乐园的新进展会反向解锁主入口。
-    while (masterRun != null && gameResult.progressed) {
+    var needsTaskRefresh = taskResults.values.any { it.progressed } || gameResult.progressed
+    while (!gameResult.blocked && needsTaskRefresh) {
         if (Thread.currentThread().isInterrupted) throw InterruptedException("金豆任务流程已中断")
         if (ApplicationHookConstants.isOffline() || !RpcDailyCircuit.isCurrent(identity)) return
-        val refreshed = masterRun.runTaskFlow(executeIntervalInt)
-        taskResults = taskResults + (masterRun to refreshed)
-        confirmedTaskProgress = confirmedTaskProgress || refreshed.progressed
-        if (gameResult.blocked || !refreshed.progressed || refreshed.interrupted) break
-        gameResult = GoldenBeanTreasureSupport.runGameCenterOpportunityFlow(attemptedGameActions)
+        taskResults = entryRuns.associateWith { it.runTaskFlow(executeIntervalInt) }
+        confirmedTaskProgress = confirmedTaskProgress || taskResults.values.any { it.progressed }
+        val shouldRunGameCenter = taskResults.values.any { it.progressed } || gameResult.progressed
+        if (masterRun != null && shouldRunGameCenter) {
+            gameResult = GoldenBeanTreasureSupport.runGameCenterOpportunityFlow(attemptedGameActions)
+        }
+        needsTaskRefresh = taskResults.values.any { it.progressed } || gameResult.progressed
+    }
+    if (gameResult.blocked && masterRun != null && !ApplicationHookConstants.isOffline() && RpcDailyCircuit.isCurrent(identity)) {
+        TaskExecutionReport.current()?.recordFlow(
+            TaskFlowExecutionState(), GOLDEN_BEAN_BLACKLIST_MODULE, "金豆乐园",
+            io.github.aoguai.sesameag.task.common.TaskFlowRunResult(false, gameResult.progressed, false, 1, failureCount = 1),
+        )
     }
     val exchangedEntries = runGoldenBeanExchanges(entryRuns)
     if (exchangedEntries.isNotEmpty()) {
@@ -137,13 +146,10 @@ internal suspend fun GoldenBeanTreasure.runGoldenBeanTreasure() {
     val allTaskFlowsConfirmed = taskResults.all { (run, result) ->
         !run.failed && result.completed && !result.stopped
     }
-    val hasUnresolvedTasks = entryRuns.any { it.adapter.hasUnresolvedTasks() }
-    if (allEntrancesQueried && floatingConfirmed && minerConfirmed && allTaskFlowsConfirmed && gameResult.completed && !hasUnresolvedTasks) {
+    if (allEntrancesQueried && floatingConfirmed && minerConfirmed && allTaskFlowsConfirmed && gameResult.completed) {
         Status.setFlagToday(StatusFlags.FLAG_GOLDEN_BEAN_TASKS_DONE)
-    } else if (!hasUnresolvedTasks) {
-        Log.goldenBean("金豆夺宝任务未写入当日完成标记：任务流、矿工或金豆乐园状态尚未完成确认")
     } else {
-        Log.goldenBean("金豆夺宝仍有非黑名单待完成或待领奖任务，不写入今日完成标记")
+        Log.goldenBean("金豆夺宝任务未写入当日完成标记：任务流、矿工或金豆乐园状态尚未完成确认")
     }
     // 先保存金豆最终确认结果，再续接依赖任务，避免收尾读到旧的依赖状态。
     if (confirmedTaskProgress || exchangedEntries.isNotEmpty() || signedToday || gameResult.progressed) {
@@ -188,10 +194,11 @@ internal fun GoldenBeanTreasure.runGoldenBeanMall() {
                 val snapshot = GoldenBeanTreasureSupport.queryLiveMallItems()
                 val products = snapshot.payload.getJSONArray("items")
                 var selectedProduct: Pair<JSONObject, JSONObject>? = null
-                for (i in 0 until products.length()) {
+                // 目录展示按规格键保留最后一次返回的条目，资格和价格也必须来自同一条。
+                for (i in products.length() - 1 downTo 0) {
                     val spu = products.getJSONObject(i)
                     val skus = spu.optJSONArray("skuModelList") ?: continue
-                    for (j in 0 until skus.length()) {
+                    for (j in skus.length() - 1 downTo 0) {
                         val sku = skus.getJSONObject(j)
                         if ("${spu.optString("spuId")}:${sku.optString("skuId")}" == selectedId) {
                             selectedProduct = spu to sku
@@ -234,6 +241,7 @@ internal fun GoldenBeanTreasure.runGoldenBeanMall() {
                 ))
                 checkCurrent()
                 if (response == null) {
+                    TaskExecutionReport.current()?.recordException()
                     Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, "金豆商城兑换响应为空，保留待确认:$selectedId")
                     return@execute
                 }
@@ -245,6 +253,13 @@ internal fun GoldenBeanTreasure.runGoldenBeanMall() {
                 if (response.opt("canBuy") == false || failure?.failureType in setOf(
                         TaskRpcFailureType.NON_RETRYABLE_INVALID, TaskRpcFailureType.UNSUPPORTED_NO_CLOSURE,
                     )) {
+                    TaskExecutionReport.current()?.recordException()
+                    if (acknowledged || !response.isNull("orderNo") && response.optString("orderNo").isNotBlank()) {
+                        Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, "金豆商城兑换结果冲突[${item.name}]，保留待确认")
+                        request.put("acknowledged", acknowledged).put("orderNo", response.optString("orderNo"))
+                        store.put(GOLDEN_BEAN_MALL_PENDING, request.toString(), requirePersistence = true)
+                        return@execute
+                    }
                     Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, "金豆商城未受理兑换[${item.name}]:$response")
                     store.put(GOLDEN_BEAN_MALL_PENDING, "{}", requirePersistence = true)
                     break
@@ -269,9 +284,12 @@ private fun confirmGoldenBeanMallExchange(store: UserDataStore, pending: JSONObj
         checkCurrent()
         val before = pending.getJSONArray("beforeOrderNos")
         val existed = (0 until before.length()).any { before.optString(it) == orderNo }
-        if (!pending.optBoolean("acknowledged") || orderNo.isBlank() || existed ||
-            orders.none { it.optString("orderNo") == orderNo }
+        val order = orders.singleOrNull { it.optString("orderNo") == orderNo }
+        if (!pending.optBoolean("acknowledged") || orderNo.isBlank() || orderNo == "null" || existed || order == null ||
+            !order.isNull("spuId") && order.optString("spuId") != pending.optString("spuId") ||
+            !order.isNull("skuId") && order.optString("skuId") != pending.optString("skuId")
         ) {
+            TaskExecutionReport.current()?.recordException()
             Log.error(GOLDEN_BEAN_BLACKLIST_MODULE,
                 "金豆商城待确认[${pending.optString("name")}] requestId=${pending.optString("requestId")} " +
                     "orderNo=$orderNo，未确认对应新增订单，不重复提交")
@@ -290,7 +308,7 @@ private fun confirmGoldenBeanMallExchange(store: UserDataStore, pending: JSONObj
     }
     checkCurrent()
     store.put(GOLDEN_BEAN_MALL_PENDING, "{}", requirePersistence = true)
-    Log.goldenBean("金豆商城已确认兑换[${pending.optString("name")}][订单$orderNo]")
+    Log.goldenBean("金豆商城已确认新增订单[${pending.optString("name")}][订单$orderNo]")
     return true
 }
 
@@ -490,7 +508,7 @@ private class GoldenBeanTaskFlowAdapter(
             val stableIdentifier = taskId.ifBlank { groupId }.ifBlank { "UNKNOWN_$index" }
             val stableId = stableBlacklistKey(sceneCode, stableIdentifier)
             val rightsTimesLimit = task.optInt("rightsTimesLimit", 0)
-            val rightsTimes = task.optInt("rightsTimes", 0)
+            val rightsTimes = task.optInt("rightsTimes", -1)
 
             items.add(
                 TaskFlowItem(
@@ -507,7 +525,7 @@ private class GoldenBeanTaskFlowAdapter(
                             .map { stableBlacklistKey(sceneCode, it) },
                     raw = task,
                     progress = buildTaskProgress(task),
-                    current = rightsTimes.takeIf { rightsTimesLimit > 0 },
+                    current = rightsTimes.takeIf { it >= 0 && rightsTimesLimit > 0 },
                     limit = rightsTimesLimit.takeIf { it > 0 },
                 ),
             )
@@ -531,6 +549,11 @@ private class GoldenBeanTaskFlowAdapter(
         }
 
     override fun hasProgress(previous: TaskFlowItem, current: TaskFlowItem): Boolean {
+        if (previous.limit != current.limit) return false
+        if (previous.status.uppercase() in setOf("FINISHED", "TO_RECEIVE")) {
+            val received = previous.raw?.optLong("alreadyReceiveAwardCount", -1L) ?: -1L
+            return received >= 0 && (current.raw?.optLong("alreadyReceiveAwardCount", -1L) ?: -1L) > received
+        }
         if (previous.current != null && current.current != null && current.current > previous.current) return true
         val before = previous.raw?.optInt("taskProgress", -1) ?: -1
         return before >= 0 && (current.raw?.optInt("taskProgress", -1) ?: -1) > before
@@ -554,8 +577,8 @@ private class GoldenBeanTaskFlowAdapter(
         return true
     }
 
-    override fun isUnresolvedWhenSkipped(item: TaskFlowItem): Boolean =
-        item.status.uppercase() !in setOf("RECEIVED", "DONE") && !isBlacklisted(item)
+    override fun isUnresolvedWhenSkipped(item: TaskFlowItem, autoBlacklist: Set<String>): Boolean =
+        item.status.uppercase() !in setOf("RECEIVED", "DONE") && !isBlacklisted(item, autoBlacklist)
 
     override fun receive(item: TaskFlowItem): TaskFlowActionResult {
         if (item.type.isBlank()) {
@@ -581,11 +604,15 @@ private class GoldenBeanTaskFlowAdapter(
         items: List<TaskFlowItem>,
         submitted: JSONObject?,
     ): Boolean? {
-        if (action != TaskFlowAction.RECEIVE || item.current == null || item.limit == null ||
-            item.current >= item.limit || item.limit <= 1
-        ) return null
-        val refreshed = items.firstOrNull { isSameTask(item, it) } ?: return null
-        if (refreshed.status != "TODO" || refreshed.current != item.current) return null
+        if (action != TaskFlowAction.RECEIVE) return null
+        val asset = item.raw?.optString("assetId").orEmpty()
+        val refreshed = items.singleOrNull {
+            it.id == item.id && isSameTask(item, it) && (asset.isBlank() || it.raw?.optString("assetId") == asset)
+        } ?: return false
+        if (refreshed.status.uppercase() in setOf("RECEIVED", "DONE") || hasProgress(item, refreshed)) return true
+        if (refreshed.status.uppercase() != "TODO" || item.current == null || item.limit == null ||
+            item.current >= item.limit || item.limit <= 1 || refreshed.current != item.current
+        ) return false
 
         // 多档奖励领取后可回到同一次数的 TODO；必须同时有本次增奖回执。
         val receipt = submitted?.optString("raw")?.takeIf { it.isNotBlank() } ?: return false
@@ -692,22 +719,6 @@ private class GoldenBeanTaskFlowAdapter(
         Log.error(GOLDEN_BEAN_BLACKLIST_MODULE, message)
     }
 
-    fun hasUnresolvedTasks(): Boolean {
-        val taskList = latestTaskResponse.optJSONArray("taskList") ?: return true
-        for (index in 0 until taskList.length()) {
-            val task = taskList.optJSONObject(index) ?: continue
-            if (task.optString("sceneCode") != entry.taskSceneCode) {
-                continue
-            }
-            if (task.optString("taskStatus").uppercase() !in setOf("RECEIVED", "DONE") &&
-                !isTaskBlacklisted(task)
-            ) {
-                return true
-            }
-        }
-        return false
-    }
-
     fun isMinerEntryReceived(): Boolean {
         val taskList = latestTaskResponse.optJSONArray("taskList") ?: return false
         for (index in 0 until taskList.length()) {
@@ -720,14 +731,6 @@ private class GoldenBeanTaskFlowAdapter(
             }
         }
         return false
-    }
-
-    private fun isTaskBlacklisted(task: JSONObject): Boolean {
-        val sceneCode = task.optString("sceneCode")
-        return listOf(task.optString("taskId"), task.optString("groupId"))
-            .filter { it.isNotBlank() }
-            .map { stableBlacklistKey(sceneCode, it) }
-            .any { TaskBlacklist.isTaskInBlacklist(moduleName, it) }
     }
 
     private fun hasTaskAction(item: TaskFlowItem): Boolean {
@@ -755,7 +758,7 @@ private class GoldenBeanTaskFlowAdapter(
         val parts = mutableListOf<String>()
         val rightsTimesLimit = task.optInt("rightsTimesLimit", 0)
         if (rightsTimesLimit > 0) {
-            parts.add("rights=${task.optInt("rightsTimes", 0)}/$rightsTimesLimit")
+            parts.add("rights=${task.optInt("rightsTimes", -1)}/$rightsTimesLimit")
         }
         val taskRequire = task.optInt("taskRequire", 0)
         if (taskRequire > 0) {

@@ -51,6 +51,50 @@ object AntMemberRpcCall {
             .apply { if (recommended) put("extInfo", JSONObject().put("componentCode", "musi_test")) }).toString(),
     )
 
+    fun queryGameGift(appId: String): String = RequestManager.requestString(
+        "com.alipay.gameclub.biz.rpc.gift.queryGameGift",
+        JSONArray().put(JSONObject().put("appId", appId).put("giftType", "common")
+            .put("source", GAME_CENTER_SOURCE)).toString(),
+    )
+
+    fun receiveGameGift(appId: String, giftId: String): String = RequestManager.requestString(
+        "com.alipay.gameopenpromo.biz.rpc.gift.receiveGameGift",
+        JSONArray().put(JSONObject().put("appId", appId).put("giftId", giftId)
+            .put("source", GAME_CENTER_SOURCE)).toString(),
+    )
+
+    fun queryParcelMapRewards(): String = RequestManager.requestString(
+        "alipay.mobile.logisticsinteraction.game.parcelMap.queryAllRewards",
+        "[{}]",
+    )
+
+    fun queryParcelMapTaskRewards(): String = RequestManager.requestString(
+        "alipay.mobile.logisticsinteraction.game.parcelMap.queryTaskRewards",
+        "[{}]",
+    )
+
+    fun receiveAllParcelRewards(): String = RequestManager.requestString(
+        "alipay.mobile.logisticsinteraction.game.parcelMap.receiveAllRewards",
+        "[{}]",
+    )
+
+    fun queryParcelPointAccount(): String = RequestManager.requestString(
+        "alipay.mobile.logisticsinteraction.account.queryPointAccount",
+        "[{}]",
+    )
+
+    fun queryParcelPromoTasks(taskCenInfo: String): String = RequestManager.requestString(
+        "alipay.promoprod.task.listQuery",
+        JSONArray().put(JSONObject().put("consultAccessFlag", true).put("taskCenInfo", taskCenInfo)).toString(),
+    )
+
+    fun triggerParcelPromoTask(taskId: String, stage: String, taskCenInfo: String): String =
+        RequestManager.requestString(
+            "alipay.promoprod.applet.trigger",
+            JSONArray().put(JSONObject().put("appletId", taskId).put("retryFlag", "true")
+                .put("stageCode", stage).put("taskCenInfo", taskCenInfo)).toString(),
+        )
+
     fun triggerExpressTask(taskId: String, stage: String): String = RequestManager.requestString(
         "alipay.promoprod.applet.trigger",
         JSONArray().put(JSONObject().put("appletId", taskId).put("stageCode", stage)
@@ -166,10 +210,10 @@ object AntMemberRpcCall {
     }
 
     @JvmStatic
-    fun queryMemberSigninCalendar(): String {
+    fun queryMemberSigninCalendar(autoSignIn: Boolean): String {
         val args =
             JSONObject().apply {
-                put("autoSignIn", true)
+                put("autoSignIn", autoSignIn)
                 put("chInfo", "memberHomePage_ch_mytab")
                 put("invitorUserId", "")
                 put("sceneCode", "QUERY")
@@ -700,12 +744,13 @@ object AntMemberRpcCall {
      * 游戏中心赚现金首页
      */
     @JvmStatic
-    fun queryGameCenterP2eHomePage(source: String = GAME_CENTER_SOURCE): String {
+    fun queryGameCenterP2eHomePage(source: String = GAME_CENTER_SOURCE, zhimaAppId: String? = null): String {
         val args =
             JSONObject().apply {
                 put("canAddHome", true)
                 put("frontEndVersion", GAME_CENTER_P2E_FRONT_END_VERSION)
-                put("p2eVersion", "")
+                put("appId", zhimaAppId)
+                put("p2eVersion", if (zhimaAppId == null) "" else "ZHIMA")
                 put("deviceLevel", "high")
                 put("screenType", 10)
                 put("source", source)
@@ -726,12 +771,14 @@ object AntMemberRpcCall {
     fun queryGameCenterP2eTaskList(
         source: String = GAME_CENTER_P2E_SOURCE,
         sessionId: String = System.currentTimeMillis().toString(),
+        zhimaAppId: String? = null,
     ): String {
         val args =
             JSONObject().apply {
                 put("deviceLevel", "high")
                 put("frontEndVersion", GAME_CENTER_P2E_FRONT_END_VERSION)
-                put("p2eVersion", "")
+                put("appId", zhimaAppId)
+                put("p2eVersion", if (zhimaAppId == null) "" else "ZHIMA")
                 put("panelLaunchableCheckMap", JSONObject().put("SET_HEAD_TASK", true))
                 put("sessionId", sessionId)
                 put("setHeadPanelCheck", true)
@@ -827,28 +874,30 @@ object AntMemberRpcCall {
     /**
      * 游戏中心赚现金任务领奖
      */
-    fun queryGameCenterBonusTasks(source: String): String = RequestManager.requestString(
+    fun queryGameCenterBonusTasks(source: String, zhimaAppId: String? = null): String = RequestManager.requestString(
         "com.alipay.gameucdp.space.queryBySpaceCodeList",
         JSONArray().put(JSONObject()
-            .put("__git", GAME_CENTER_GIT).put("appId", GAME_CENTER_P2E_APP_ID)
-            .put("bizExtInfo", JSONObject().put("appId", GAME_CENTER_P2E_APP_ID)
-                .put("p2eVersion", "").put("subscribePanelCheck", "true"))
+            .put("__git", GAME_CENTER_GIT).put("appId", zhimaAppId ?: GAME_CENTER_P2E_APP_ID)
+            .put("bizExtInfo", JSONObject().put("appId", zhimaAppId ?: GAME_CENTER_P2E_APP_ID)
+                .put("p2eVersion", if (zhimaAppId == null) "" else "ZHIMA").put("subscribePanelCheck", "true"))
             .put("deviceLevel", "high").put("unityDeviceLevel", "high")
-            .put("p2eVersion", "").put("source", source).put("sourceTab", "p2e")
+            .put("p2eVersion", if (zhimaAppId == null) "" else "ZHIMA").put("source", source).put("sourceTab", "p2e")
             .put("spaceCodeList", JSONArray().put("p2e_ucdp_layer"))).toString(),
     )
 
-    fun receiveGameCenterBonusPrize(task: JSONObject): String = RequestManager.requestString(
+    fun receiveGameCenterBonusPrize(task: JSONObject, zhimaAppId: String? = null): String = RequestManager.requestString(
         "com.alipay.gamecenteruprod.biz.rpc.p2e.receiveBonusTaskPrize",
-        JSONArray().put(JSONObject().put("appId", GAME_CENTER_P2E_APP_ID).put("p2eVersion", "")
+        JSONArray().put(JSONObject().put("appId", zhimaAppId ?: GAME_CENTER_P2E_APP_ID)
+            .put("p2eVersion", if (zhimaAppId == null) "" else "ZHIMA")
             .put("outBizNo", task.getString("outBizNo")).put("sign", task.getString("sign"))).toString(),
     )
 
     @JvmStatic
-    fun receiveGameCenterMilestone(task: JSONObject, source: String, oriChInfo: String): String =
+    fun receiveGameCenterMilestone(task: JSONObject, source: String, oriChInfo: String, zhimaAppId: String? = null): String =
         RequestManager.requestString(
             "com.alipay.gamecenteruprod.biz.rpc.p2e.receiveTaskMileStoneReward",
             JSONArray().put(JSONObject().put("taskMileStoneId", task.optString("taskMileStoneId"))
+                .apply { if (zhimaAppId != null) put("appId", zhimaAppId).put("p2eVersion", "ZHIMA") }
                 .put("outBizNo", task.optString("outBizNo")).put("sign", task.optString("sign"))
                 .put("source", source).put("oriChInfo", oriChInfo)).toString(),
         )
@@ -859,9 +908,11 @@ object AntMemberRpcCall {
         actionChannel: String,
         source: String,
         oriChInfo: String,
+        zhimaAppId: String? = null,
     ): String {
         val args =
             JSONObject().apply {
+                if (zhimaAppId != null) put("appId", zhimaAppId).put("p2eVersion", "ZHIMA")
                 put("actionChannel", actionChannel)
                 put("activityId", task.optString("activityId").ifBlank { "P2E_PLATFORM_TASK" })
                 put("__git", GAME_CENTER_GIT)
@@ -886,12 +937,13 @@ object AntMemberRpcCall {
         index: Int,
         signSequenceId: String,
         source: String = GAME_CENTER_SOURCE,
+        zhimaAppId: String? = null,
     ): String {
         val args =
             JSONObject().apply {
                 put("date", date)
-                put("appId", GAME_CENTER_P2E_APP_ID)
-                put("p2eVersion", "")
+                put("appId", zhimaAppId ?: GAME_CENTER_P2E_APP_ID)
+                put("p2eVersion", if (zhimaAppId == null) "" else "ZHIMA")
                 put("index", index)
                 put("signSequenceId", signSequenceId)
                 put("source", source)
@@ -904,8 +956,9 @@ object AntMemberRpcCall {
     }
 
     @JvmStatic
-    fun drawGameCenterP2eGold(): String {
+    fun drawGameCenterP2eGold(zhimaAppId: String? = null): String {
         val args = JSONObject().put("__git", GAME_CENTER_GIT)
+        if (zhimaAppId != null) args.put("appId", zhimaAppId).put("p2eVersion", "ZHIMA")
         return RequestManager.requestString(
             "com.alipay.gamecenteruprod.biz.rpc.p2e.drawGold",
             JSONArray().put(args).toString(),
